@@ -86,6 +86,23 @@ def afni_to_nifti(head: Path):
     print(f"  afni->nifti {out.name}", flush=True)
 
 
+def minc_to_nifti(raw: Path, work: Path):
+    """The wrapper refuses mixed MINC/NIfTI inputs (ITK MINC reader limitation), and every
+    other mouse image is NIfTI. Convert the Dorr 2008 MINC template and labels with ITK's
+    own ConvertImage, so the NIfTI geometry is exactly what ANTs reads from the MINC."""
+    if shutil.which("ConvertImage") is None:
+        sys.exit("ConvertImage (ANTs) not on PATH; needed to convert m_dorr2008 MINC files")
+    work.mkdir(parents=True, exist_ok=True)
+    for name, ptype in (("male-female-mouse-atlas", "0"), ("c57_fixed_labels_resized", "3")):
+        src, out = raw / f"{name}.mnc", work / f"{name}.nii.gz"
+        if src.exists() and not out.exists():
+            tmp = out.with_name(".tmp-" + out.name)  # rename on success: no partial outputs
+            subprocess.run(["ConvertImage", "3", str(src), str(tmp), ptype], check=True,
+                           capture_output=True)
+            os.replace(tmp, out)
+            print(f"  minc->nifti {out.name}", flush=True)
+
+
 def fix_mircen_label_headers(work: Path):
     """MIRCen label/section-mask volumes are voxel-aligned with their T2 image but carry
     a header with all three axes flipped, so in physical space they do not overlap the
@@ -131,6 +148,8 @@ def prepare(data_dir: Path, datasets):
                 afni_to_nifti(head)
             if ds == "q_mircen_macset":
                 fix_mircen_label_headers(work)
+        if ds == "m_dorr2008":
+            minc_to_nifti(raw, work)
 
 
 # ----------------------------------------------------------------- manifest --

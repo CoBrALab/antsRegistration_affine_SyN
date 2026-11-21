@@ -315,11 +315,14 @@ def m_allen_ccf(data_dir, ds):
 
 @rule
 def m_dorr2008(data_dir, ds):
-    t = raw(data_dir, ds) / "male-female-mouse-atlas.mnc"
-    r = img(data_dir, ds, "mouse", "Dorr2008", "T2w", t, template=True, notes="MINC")
+    # NIfTI copies written by `cohort.py prepare` (ITK ConvertImage): the wrapper cannot
+    # mix MINC with NIfTI inputs, and all mouse subjects are NIfTI.
+    w = work(data_dir, ds)
+    t = w / "male-female-mouse-atlas.nii.gz"
+    r = img(data_dir, ds, "mouse", "Dorr2008", "T2w", t, template=True,
+            notes="NIfTI converted from distributed MINC with ITK ConvertImage")
     yield r
-    yield derived(data_dir, r, "labels", "Dorr62", raw(data_dir, ds) / "c57_fixed_labels_resized.mnc",
-                  "manual")
+    yield derived(data_dir, r, "labels", "Dorr62", w / "c57_fixed_labels_resized.nii.gz", "manual")
 
 
 @rule
