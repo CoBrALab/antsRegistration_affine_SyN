@@ -201,6 +201,44 @@ def evaluate(derived, mov, fix, fix_is_template=False):
     return "none", "", ""
 
 
+def _frame_code(r):
+    """Coordinate frame ITK uses: sform if sform_code > 0, else qform (NIfTI only)."""
+    try:
+        q, sf = int(r["qform_code"]), int(r["sform_code"])
+    except (KeyError, ValueError):
+        return None
+    return sf if sf > 0 else q
+
+
+def _box(r):
+    import itertools
+    import numpy as np
+    sz = np.array([float(x) for x in r["size"].split("x")][:3])
+    sp = np.array([float(x) for x in r["spacing"].split("x")][:3])
+    o = np.array([float(x) for x in r["origin"].split("x")][:3])
+    d = [float(x) for x in r["direction"].split("x")]
+    n = int(round(len(d) ** 0.5))
+    D = np.array(d).reshape(n, n)[:3, :3]
+    pts = np.array([o + D @ (np.array(c) * (sz - 1) * sp) for c in itertools.product([0, 1], repeat=3)])
+    return pts.min(0), pts.max(0)
+
+
+def shared_frame(m, f):
+    """(ok, reason): can the scanner-space identity serve as a reference for m -> f?
+    Requires the same NIfTI frame code and physical boxes overlapping by >= 50% of the
+    smaller box."""
+    import numpy as np
+    cm, cf = _frame_code(m), _frame_code(f)
+    if cm is not None and cf is not None and cm != cf:
+        return False, f"headers use different frames (frame codes {cm} vs {cf})"
+    (a0, a1), (b0, b1) = _box(m), _box(f)
+    inter = np.clip(np.minimum(a1, b1) - np.maximum(a0, b0), 0, None).prod()
+    small = min(np.prod(np.maximum(a1 - a0, 1e-9)), np.prod(np.maximum(b1 - b0, 1e-9)))
+    if inter / small < 0.5:
+        return False, f"images barely overlap in physical space ({inter / small:.0%})"
+    return True, ""
+
+
 def _strength(ev):
     """Lower is stronger evidence."""
     return {"tre": 0, "dice": 0, "sparse_dice": 1, "tmpl_tre": 1, "tmpl_dice": 1,
@@ -234,9 +272,14 @@ def build(data_dir, bench_dir):
         m, f = readable[mov], readable[fix]
         ev, mgt, fgt = evaluate(derived, mov, fix, fix_is_template=f["is_template"] == "yes")
         same_session = m["subject"] == f["subject"] and m["session"] == f["session"]
+        frame_ok, frame_why = shared_frame(m, f)
         if ptype in ("xcontrast", "func2struct", "dwi2struct") and ev in ("none", "mask_dice") \
                 and same_session:
-            ev = "scanner_space"
+            if frame_ok:
+                ev = "scanner_space"
+            else:
+                ev = "none"
+                notes = "; ".join(x for x in (notes, f"no scanner-space reference: {frame_why}") if x)
         if ptype in ("func2struct", "dwi2struct"):
             if m["is_template"] == "no":
                 notes = "; ".join(x for x in (notes, "scanner space approximate: subject motion between "
