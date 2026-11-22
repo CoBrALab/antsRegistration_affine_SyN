@@ -96,6 +96,17 @@ def sh(cmd, log=None, env=None, timeout=None):
 
 
 def load(path):
+    """Array of an image; formats nibabel cannot read (NRRD, ...) go through ITK."""
+    path = Path(path)
+    if not path.name.endswith((".nii", ".nii.gz")):
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)  # never write into raw/
+        cache = CACHE_DIR / (hashlib.sha1(str(path).encode()).hexdigest()[:12] + f"-{path.name}.nii.gz")
+        if not cache.exists():
+            tmp = cache.with_name(cache.name + ".tmp.nii.gz")
+            subprocess.run(["ConvertImage", "3", str(path), str(tmp)], check=True,
+                           capture_output=True)
+            os.replace(tmp, cache)
+        path = cache
     return np.asanyarray(nib.load(str(path)).dataobj)
 
 
@@ -394,6 +405,7 @@ def summarize(rows, out):
 # ------------------------------------------------------------------- main ---
 
 IMAGE_PATH = {}
+CACHE_DIR = Path("/nonexistent")
 
 
 def main():
@@ -434,6 +446,8 @@ def main():
         if shutil.which(tool) is None:
             sys.exit(f"{tool} (ANTs) not on PATH")
     data = Path(a.data_dir).expanduser()
+    global CACHE_DIR
+    CACHE_DIR = data / "work" / "_nifti_cache"
     with open(data / "images.tsv") as f:
         IMAGE_PATH.update({r["image_id"]: r["path"] for r in csv.DictReader(f, delimiter="\t")})
     with open(data / "pairs.tsv") as f:
@@ -455,7 +469,7 @@ def main():
     (out / "run.json").write_text(json.dumps({
         "started": datetime.datetime.now().isoformat(timespec="seconds"),
         "args": vars(a), "n_pairs": len(sel),
-        "repo_commit": git("rev-parse", "HEAD"), "repo_dirty": bool(git("status", "--porcelain")),
+        "repo_commit": git("rev-parse", "HEAD"), "repo_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
         "method": a.method,
         "wrapper_sha256": (hashlib.sha256(Path(a.wrapper).read_bytes()).hexdigest()
                            if a.method == "wrapper" else None),
@@ -474,8 +488,14 @@ def main():
                   f"{r['status']} {r['runtime_s']}s {r['metric']}={r.get('value', '')} "
                   f"(identity {r.get('baseline', '')})", flush=True)
     aggregate(rows, sel, out)
+    # Merge with earlier results of this label so partial reruns do not drop rows.
+    res = out / "results.tsv"
+    if res.exists():
+        with open(res) as f:
+            mine = {r["pair_id"] for r in rows}
+            rows += [r for r in csv.DictReader(f, delimiter="\t") if r["pair_id"] not in mine]
     rows.sort(key=lambda r: r["pair_id"])
-    with open(out / "results.tsv", "w", newline="") as f:
+    with open(res, "w", newline="") as f:
         w = csv.DictWriter(f, RESULT_COLUMNS, delimiter="\t", extrasaction="ignore",
                            restval="", lineterminator="\n")
         w.writeheader()

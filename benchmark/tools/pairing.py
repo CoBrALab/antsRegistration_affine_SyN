@@ -223,11 +223,23 @@ def _box(r):
     return pts.min(0), pts.max(0)
 
 
+# Images whose scanner-frame geometry is in doubt (checked by hand; see README).
+SUSPECT_FRAME = {
+    # Only MADI T2w stored with qform/sform code 1 (others: code 2), x axis opposite to the
+    # same animal's T1w on an identical grid, yet voxel data match neither as stored nor
+    # mirrored (edge correlation 0.25/0.27 vs ~0.49 for m01/m05): acquired differently.
+    "q_madi700:m03:T2w": "MADI m03 T2w header frame in doubt",
+}
+
+
 def shared_frame(m, f):
     """(ok, reason): can the scanner-space identity serve as a reference for m -> f?
     Requires the same NIfTI frame code and physical boxes overlapping by >= 50% of the
     smaller box."""
     import numpy as np
+    for r in (m, f):
+        if r["image_id"] in SUSPECT_FRAME:
+            return False, SUSPECT_FRAME[r["image_id"]]
     cm, cf = _frame_code(m), _frame_code(f)
     if cm is not None and cf is not None and cm != cf:
         return False, f"headers use different frames (frame codes {cm} vs {cf})"
