@@ -20,6 +20,8 @@ benchmark/
   tools/cohort.py      prepare (unpack) -> manifest (images.tsv) -> pairs (pairs.tsv)
   tools/rules.py       per-dataset file -> record rules (what is an image / mask / label / landmark)
   tools/pairing.py     pair generation, evaluation choice, tune/test split, tiers
+  tools/run_benchmark.py   bidirectional runner, multi-metric scorer, landscape QC montages
+  tools/plot_benchmark.py  aggregate comparison & single-run metric dashboards
   tools/select_subjects.py  how subjects.tsv was chosen (maintainer step)
   manifest/            snapshot of images.tsv + pairs.tsv as built (relative paths)
   pairs_summary.tsv    counts per species x dataset x pair type x tier x evaluation
@@ -33,6 +35,10 @@ export PATH=/opt/ANTs/bin:$PATH            # PrintHeader is used to record ITK g
 benchmark/tools/cohort.py prepare          # unpack archives into DATA_DIR/work/
 benchmark/tools/cohort.py manifest         # DATA_DIR/images.tsv
 benchmark/tools/cohort.py pairs            # DATA_DIR/pairs.tsv + benchmark/pairs_summary.tsv
+
+# Run bidirectional (A->B and B->A) baseline & wrapper benchmarks and generate comparison plots:
+uv run benchmark/tools/run_benchmark.py --label smoke-synscript-tune --tier smoke --split tune --direction both --method syn-script --jobs 4 --threads 8
+uv run benchmark/tools/run_benchmark.py --label smoke-wrapper-tune --tier smoke --split tune --direction both --method wrapper --compare smoke-synscript-tune --jobs 4 --threads 8
 ```
 
 **Requirements:**
@@ -117,9 +123,27 @@ registration tool would mostly reward agreeing with that tool. The rules are:
 
 **Pairs with `eval=none`** are still useful for robustness: convergence,
 failure rate, runtime, and Jacobian determinant sanity (fraction of voxels
-with det≤0). Two further scores do not depend on labels:
-- **Inverse consistency.** Run A→B and B→A, and check that the composed
-  transform is close to identity.
+with det≤0). `tools/run_benchmark.py` and `tools/plot_benchmark.py` also
+compute label-free bidirectional consistency, multi-metric similarity, and
+visual QC outputs across **every** pair:
+- **Bidirectional evaluation & inverse consistency (`--direction both`, default).**
+  Every pair `Pxxxxx` (`A → B`, `direction=fwd`) is also run in reverse as
+  `Pxxxxx_rev` (`B → A`, `direction=rev`), testing asymmetric fixed-space
+  virtual-domain and affine effects. Deterministic foreground point sets are
+  mapped through $T_{A\to B}$ and $T_{B\to A}^{-1}$ to report `inv_cons_mm`
+  (mean inverse-consistency discrepancy in physical `mm`, normalized for `µm`
+  NRRD headers).
+- **Complementary foreground similarity metrics (with `*_identity` baselines).**
+  Every registration reports 4 metrics inside the fixed foreground mask:
+  `nmi` (64-bin Normalized Mutual Information), `ncc` ($5^3$ local neighborhood
+  cross-correlation magnitude $|r|$), `ngf` (3D Normalized Gradient Fields
+  $\cos^2\theta$), and `grad_cc` (Pearson correlation of physical-space 3D
+  Gaussian gradient magnitudes $|\nabla I|$).
+- **Landscape visual QC montages & comparison dashboards.** Each run writes
+  per-pair 3-plane slice overlays (`<pair_id>/qc_slices.png`), `~16:9`
+  landscape contact sheets (`montage.png`, `montage_<species>.png`),
+  `metrics_summary.png`, and (when `--compare <baseline>` is given)
+  `comparison.png` + `comparison_vs_<baseline>.tsv`.
 - **Synthetic-warp recovery.** Apply a known random affine plus smooth
   deformation to an image, then score how well it is recovered.
 
@@ -229,8 +253,9 @@ pair ids.
   against its next two neighbours in hash order. A second ring runs over just
   the subjects that have ground truth.
 - `suggested_args` holds a starting point per pair type:
-  - `xcontrast`: `--linear-type rigid --skip-nonlinear --close`
-  - `longitudinal`: rigid, linear only
+  - `xcontrast`: `--linear-type rigid --skip-nonlinear --close` (or `--far` when headers lack a shared scanner frame, e.g. `q_ds004620`)
+  - `longitudinal`, `func2struct`, `dwi2struct`: `--linear-type rigid --skip-nonlinear` (`+ --far` when structural header is sphinx-misoriented, e.g. `q_ds003989`)
+  - pairs crossing bulk-orientation conventions (`m_allen_ccf` PIR NRRD, `m_ben_t2` 2D coronal qform, `q_ds003989` sphinx T1w, `q_ds004620` `sform_code=0` T1w): `--far`
   - every other type: wrapper defaults
 
   Add `--moving-mask` / `--fixed-mask` from the `*_mask` columns to test the
