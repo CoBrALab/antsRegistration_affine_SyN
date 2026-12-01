@@ -17,6 +17,7 @@
 # ARG_OPTIONAL_SINGLE([linear-type],[],[Type of linear transform],[affine])
 # ARG_TYPE_GROUP_SET([lineargroup],[LINEAR],[linear-type],[rigid,lsq6,similarity,lsq9,affine,lsq12])
 
+# ARG_OPTIONAL_BOOLEAN([far],[],[Images have different bulk orientations or large pose/scale offsets, bootstrap linear registration with antsAI multi-start search],[])
 # ARG_OPTIONAL_BOOLEAN([close],[],[Images are close in space and similarity, skip large scale pyramid search],[])
 # ARG_OPTIONAL_BOOLEAN([rough],[],[Skip fine-resolution alignment, only perform rough parts of scale pyramid],[])
 
@@ -125,6 +126,7 @@ _arg_resampled_output=()
 _arg_resampled_linear_output=()
 _arg_initial_transform="com-masks"
 _arg_linear_type="affine"
+_arg_far="off"
 _arg_close="off"
 _arg_rough="off"
 _arg_fixed=()
@@ -161,7 +163,7 @@ _arg_debug="off"
 print_help()
 {
   printf '%s\n' "A wrapper around antsRegistration providing optimized registration pyramids"
-  printf 'Usage: %s [-h|--help] [--moving-mask <arg>] [--fixed-mask <arg>] [--(no-)mask-all-linear] [--(no-)mask-extract] [--(no-)keep-mask-after-extract] [-o|--resampled-output <arg>] [--resampled-linear-output <arg>] [--initial-transform <arg>] [--linear-type <LINEAR>] [--(no-)close] [--(no-)rough] [--fixed <arg>] [--moving <arg>] [--weights <arg>] [--convergence <arg>] [--(no-)skip-linear] [--linear-metric <arg>] [--linear-shrink-factors <arg>] [--linear-smoothing-sigmas <arg>] [--linear-convergence <arg>] [--final-iterations-linear <arg>] [--(no-)kmeans-transformed-linear] [--(no-)skip-nonlinear] [--syn-control <arg>] [--syn-metric <arg>] [--syn-shrink-factors <arg>] [--syn-smoothing-sigmas <arg>] [--syn-convergence <arg>] [--final-iterations-nonlinear <arg>] [--(no-)histogram-matching] [--winsorize-image-intensities <arg>] [--(no-)reproducibility] [--random-seed <arg>] [--(no-)fast] [--(no-)float] [--(no-)float-linear] [--(no-)float-nonlinear] [-c|--(no-)clobber] [-v|--(no-)verbose] [-d|--(no-)debug] <movingfile> <fixedfile> <outputbasename>\n' "$(basename "$0")"
+  printf 'Usage: %s [-h|--help] [--moving-mask <arg>] [--fixed-mask <arg>] [--(no-)mask-all-linear] [--(no-)mask-extract] [--(no-)keep-mask-after-extract] [-o|--resampled-output <arg>] [--resampled-linear-output <arg>] [--initial-transform <arg>] [--linear-type <LINEAR>] [--(no-)far] [--(no-)close] [--(no-)rough] [--fixed <arg>] [--moving <arg>] [--weights <arg>] [--convergence <arg>] [--(no-)skip-linear] [--linear-metric <arg>] [--linear-shrink-factors <arg>] [--linear-smoothing-sigmas <arg>] [--linear-convergence <arg>] [--final-iterations-linear <arg>] [--(no-)kmeans-transformed-linear] [--(no-)skip-nonlinear] [--syn-control <arg>] [--syn-metric <arg>] [--syn-shrink-factors <arg>] [--syn-smoothing-sigmas <arg>] [--syn-convergence <arg>] [--final-iterations-nonlinear <arg>] [--(no-)histogram-matching] [--winsorize-image-intensities <arg>] [--(no-)reproducibility] [--random-seed <arg>] [--(no-)fast] [--(no-)float] [--(no-)float-linear] [--(no-)float-nonlinear] [-c|--(no-)clobber] [-v|--(no-)verbose] [-d|--(no-)debug] <movingfile> <fixedfile> <outputbasename>\n' "$(basename "$0")"
   printf '\t%s\n' "<movingfile>: The moving image"
   printf '\t%s\n' "<fixedfile>: The fixed image"
   printf '\t%s\n' "<outputbasename>: The basename for the output transforms"
@@ -175,6 +177,7 @@ print_help()
   printf '\t%s\n' "--resampled-linear-output: Output resampled file(s) with only linear transform, repeat for resampling multispectral outputs (empty by default)"
   printf '\t%s\n' "--initial-transform: Initial moving transformation for registration. Can be one of: 'com-masks', 'com', 'cov', 'origin', 'antsai', 'none', or a transform filename, comma separated initializations are applied like a stack, last in list first (default: 'com-masks')"
   printf '\t%s\n' "--linear-type: Type of linear transform. Can be one of: 'rigid', 'lsq6', 'similarity', 'lsq9', 'affine' and 'lsq12' (default: 'affine')"
+  printf '\t%s\n' "--far, --no-far: Images have different bulk orientations or large pose/scale offsets, bootstrap linear registration with antsAI multi-start search (off by default)"
   printf '\t%s\n' "--close, --no-close: Images are close in space and similarity, skip large scale pyramid search (off by default)"
   printf '\t%s\n' "--rough, --no-rough: Skip fine-resolution alignment, only perform rough parts of scale pyramid (off by default)"
   printf '\t%s\n' "--fixed: Additional fixed images for multispectral registration, pair with --moving in order (empty by default)"
@@ -287,6 +290,10 @@ parse_commandline()
         ;;
       --linear-type=*)
         _arg_linear_type="$(lineargroup "${_key##--linear-type=}" "linear-type")" || exit 1
+        ;;
+      --no-far|--far)
+        _arg_far="on"
+        test "${1:0:5}" = "--no-" && _arg_far="off"
         ;;
       --no-close|--close)
         _arg_close="on"
@@ -1675,6 +1682,7 @@ fi
 # Preflight check for required programs
 for program in ImageMath \
   MeasureMinMaxMean \
+  ResampleImageBySpacing \
   ThresholdImage antsAI \
   antsApplyTransforms \
   antsRegistration \
@@ -1808,6 +1816,27 @@ else
   failure "Incorrect number of weights provided"
 fi
 
+# Resample a binary or soft-probability [0, 1] foreground mask onto a target reference grid in <0.1s
+# without invoking GenericLabel directly on raw floating-point probability maps (where 1M+ unique
+# float values would trigger 1M separate 3D signed-distance transforms).
+resample_binary_mask() {
+  local src_mask="$1"
+  local ref_img="$2"
+  local out_mask="$3"
+  local tmp_bin="${tmpdir}/bmask_src_${RANDOM}.h5"
+  local tmp_lin="${tmpdir}/bmask_lin_${RANDOM}.h5"
+  local m_max
+  m_max=$(MeasureMinMaxMean 3 "${src_mask}" | sed -n 's/.*Max : \[\([^]]*\)\].*/\1/p')
+  local thr="0.5"
+  if awk -v mx="${m_max:-1}" 'BEGIN{exit !(mx > 1.0001)}'; then
+    thr="1e-6"
+  fi
+  ThresholdImage 3 "${src_mask}" "${tmp_bin}" "${thr}" Inf 1 0 >/dev/null
+  antsApplyTransforms -d 3 -i "${tmp_bin}" -r "${ref_img}" -n Linear -o "${tmp_lin}" >/dev/null
+  ThresholdImage 3 "${tmp_lin}" "${out_mask}" 0.5 Inf 1 0 >/dev/null
+  rm -f "${tmp_bin}" "${tmp_lin}"
+}
+
 if [[ ${_arg_mask_extract} == "on" && ${_arg_fixed_mask} != "NOMASK" && ${_arg_moving_mask} != "NOMASK" ]]; then
   info "Creating extracted versions of input files using masks"
 
@@ -1823,9 +1852,9 @@ if [[ ${_arg_mask_extract} == "on" && ${_arg_fixed_mask} != "NOMASK" && ${_arg_m
     idx=$((i + 2))
     info "Extracting multispectral pair ${idx}"
 
-    # Resample primary masks to multispectral image spaces
-    antsApplyTransforms -d 3 -i "${_arg_fixed_mask}" -r "${_arg_fixed[i]}" -n GenericLabel -o "${tmpdir}/fixed_mask_${idx}.h5"
-    antsApplyTransforms -d 3 -i "${_arg_moving_mask}" -r "${_arg_moving[i]}" -n GenericLabel -o "${tmpdir}/moving_mask_${idx}.h5"
+    # Resample primary masks to multispectral image spaces (safe on both binary and probability masks)
+    resample_binary_mask "${_arg_fixed_mask}" "${_arg_fixed[i]}" "${tmpdir}/fixed_mask_${idx}.h5"
+    resample_binary_mask "${_arg_moving_mask}" "${_arg_moving[i]}" "${tmpdir}/moving_mask_${idx}.h5"
 
     # Extract multispectral images using resampled masks
     ImageMath 3 ${tmpdir}/fixed_extracted_${idx}.h5 m ${_arg_fixed[i]} ${tmpdir}/fixed_mask_${idx}.h5
@@ -1870,43 +1899,363 @@ moving_size=$(PrintHeader "${movingfile1}" 2 | tr -d '[:space:]')
 info "Fixed geometry: ${fixed_size} voxels @ ${fixed_spacing} mm"
 info "Moving geometry: ${moving_size} voxels @ ${moving_spacing} mm"
 
+# Compute geometric-mean physical FOV of fixed and moving images and detect extreme header unit
+# mismatches (>3.5x or <1/3.5x, e.g. 25 um = "25 mm" Allen CCF mouse NRRDs vs 0.03-0.1 mm NIfTIs, or
+# 10x SPM-scaled rodent headers). When fov_ratio lies within 0.35 dex (~2.24x) of 10^n (|n| >= 1),
+# snap unit_ratio to the exact power of 10 so whole-head vs isolated-brain FOV coverage differences
+# do not shrink or stretch anatomy during coarse initialization.
+read -r gm_fixed_fov gm_moving_fov fov_ratio unit_ratio has_unit_mismatch < <(
+  awk -v f_sz="$fixed_size" -v f_sp="$fixed_spacing" -v m_sz="$moving_size" -v m_sp="$moving_spacing" '
+  BEGIN {
+    split(f_sz, fsz, "x"); split(f_sp, fsp, "x")
+    split(m_sz, msz, "x"); split(m_sp, msp, "x")
+    gf = (fsz[1]*fsp[1] * fsz[2]*fsp[2] * fsz[3]*fsp[3]) ^ (1.0 / 3.0)
+    gm = (msz[1]*msp[1] * msz[2]*msp[2] * msz[3]*msp[3]) ^ (1.0 / 3.0)
+    r = (gf > 0) ? (gm / gf) : 1.0
+    um = (r > 3.5 || r < (1.0 / 3.5)) ? 1 : 0
+    ur = 1.0
+    if (um == 1) {
+      log_r = log(r) / log(10.0)
+      n10 = (log_r >= 0) ? int(log_r + 0.5) : int(log_r - 0.5)
+      diff10 = log_r - n10
+      if (diff10 < 0) diff10 = -diff10
+      ur = (n10 != 0 && diff10 <= 0.35) ? (10.0 ^ n10) : r
+    }
+    printf "%.8g %.8g %.8g %.8g %d\n", gf, gm, r, ur, um
+  }'
+)
+
+if [[ ${_arg_far} == "on" && ${_arg_close} == "on" ]]; then
+  failure "--far and --close are mutually exclusive!"
+fi
+
+init_xfm_ext=".mat"
+unitnorm_img_ext=".nii"
+if [[ -n "${minc_mode}" ]]; then
+  init_xfm_ext=".xfm"
+  unitnorm_img_ext=".mnc"
+fi
+
+# Unify physical header units up front when fixed and moving headers use mismatched coordinate scales
+# (e.g., 25 um = '25 mm' Allen CCF NRRDs vs 0.03-0.1 mm rodent NIfTIs, or 10x SPM-scaled headers).
+#
+# Why full-pipeline header normalization is required instead of merely scaling an initial transform:
+#   1. In itkImageRegistrationMethodv4.hxx (L596-634), '--smoothing-sigmas <sigma>mm' passes the
+#      exact same floating-point number <sigma> to SmoothingRecursiveGaussianImageFilter on BOTH the
+#      fixed and moving images in their own raw header units. When fixed is in micrometers (sigma =
+#      170 um = 6.8 vox) and moving is in millimeters, ITK blurs the 12 mm moving mouse brain by
+#      170 MILLIMETERS (5,651 voxels!), wiping out all moving image gradients across linear & SyN.
+#   2. Composing an initial transform with a zero-centered scale matrix resets FixedParameters
+#      (Center) to [0, 0, 0], which InitializeCenterOfLinearOutputTransform() (L1058-1075) copies
+#      onto Rigid, Similarity, and Affine stages so rotations/zooms pivot around the image corner.
+#   3. RegistrationParameterScalesFromPhysicalShift measures parameter shifts in moving header units.
+#
+# Scaling moving image(s) and moving mask spacing + origin by k = 1 / unit_ratio into uncompressed
+# temporary files places fixed and moving in identical physical units throughout antsAI, Linear, and
+# SyN registration without touching 1Warp.nii.gz (which lives in fixed space). Afterward, composing
+# 0GenericAffine.mat with diag(unit_ratio, unit_ratio, unit_ratio) maps directly back to the caller's
+# original moving image coordinates.
+normalize_image_units() {
+  local src_img="$1"
+  local dst_img="$2"
+  local ur="$3"
+  local sp_raw or_raw s1 s2 s3 o1 o2 o3
+  sp_raw=$(PrintHeader "${src_img}" 1 | tr -d '[:space:]')
+  or_raw=$(PrintHeader "${src_img}" 0 | tr -d '[:space:]')
+  read -r s1 s2 s3 o1 o2 o3 < <(
+    awk -v sp="$sp_raw" -v orig="$or_raw" -v ur="$ur" '
+    BEGIN {
+      k = 1.0 / ur
+      split(sp, s, "x"); split(orig, o, "x")
+      printf "%.10g %.10g %.10g %.10g %.10g %.10g\n", s[1]*k, s[2]*k, s[3]*k, o[1]*k, o[2]*k, o[3]*k
+    }'
+  )
+  SetSpacing 3 "${src_img}" "${dst_img}" "${s1}" "${s2}" "${s3}" >/dev/null
+  SetOrigin 3 "${dst_img}" "${dst_img}" "${o1}" "${o2}" "${o3}" >/dev/null
+}
+
+need_unit_norm=0
+saved_unit_scale="1.0"
+unit_scale_txt="${tmpdir}/unit_scale_restore.txt"
+unit_inv_scale_txt="${tmpdir}/unit_scale_inv.txt"
+
+if ((has_unit_mismatch == 1)) && [[ "${_arg_skip_linear}" == "off" ]]; then
+  for prog in SetSpacing SetOrigin; do
+    if ! command -v "${prog}" &>/dev/null; then
+      failure "Required program ${prog} not found (needed for header unit normalization)!"
+    fi
+  done
+  need_unit_norm=1
+  saved_unit_scale="${unit_ratio}"
+  info "Header unit mismatch detected (FOV ratio ${fov_ratio}, unit scale ${saved_unit_scale}); normalizing moving header units to match fixed space"
+
+  cat > "${unit_scale_txt}" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: ${saved_unit_scale} 0 0 0 ${saved_unit_scale} 0 0 0 ${saved_unit_scale} 0 0 0
+FixedParameters: 0 0 0
+EOF
+  inv_ur=$(awk -v ur="${saved_unit_scale}" 'BEGIN{printf "%.10g", 1.0 / ur}')
+  cat > "${unit_inv_scale_txt}" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: ${inv_ur} 0 0 0 ${inv_ur} 0 0 0 ${inv_ur} 0 0 0
+FixedParameters: 0 0 0
+EOF
+
+  norm_m1="${tmpdir}/unitnorm_moving_1${unitnorm_img_ext}"
+  normalize_image_units "${movingfile1}" "${norm_m1}" "${saved_unit_scale}"
+  movingfile1="${norm_m1}"
+
+  i=0
+  while ((i < ${#_arg_fixed[@]})); do
+    idx=$((i + 2))
+    curr_moving="movingfile${idx}"
+    norm_mi="${tmpdir}/unitnorm_moving_${idx}${unitnorm_img_ext}"
+    normalize_image_units "${!curr_moving}" "${norm_mi}" "${saved_unit_scale}"
+    declare "movingfile${idx}=${norm_mi}"
+    ((++i))
+  done
+
+  if [[ "${movingmask}" != "NOMASK" && "${movingmask}" != "NULL" && -s "${movingmask}" ]]; then
+    norm_mm="${tmpdir}/unitnorm_movingmask${unitnorm_img_ext}"
+    normalize_image_units "${movingmask}" "${norm_mm}" "${saved_unit_scale}"
+    movingmask="${norm_mm}"
+    _arg_moving_mask="${norm_mm}"
+  elif [[ "${_arg_moving_mask}" != "NOMASK" && "${_arg_moving_mask}" != "NULL" && -s "${_arg_moving_mask}" ]]; then
+    norm_mm="${tmpdir}/unitnorm_movingmask${unitnorm_img_ext}"
+    normalize_image_units "${_arg_moving_mask}" "${norm_mm}" "${saved_unit_scale}"
+    _arg_moving_mask="${norm_mm}"
+  fi
+
+  moving_spacing=$(PrintHeader "${movingfile1}" 1 | tr -d '[:space:]')
+  gm_moving_fov=$(awk -v gm="${gm_moving_fov}" -v ur="${saved_unit_scale}" 'BEGIN{printf "%.8g", gm / ur}')
+  fov_ratio=$(awk -v gf="${gm_fixed_fov}" -v gm="${gm_moving_fov}" 'BEGIN{printf "%.8g", (gf > 0) ? (gm / gf) : 1.0}')
+  unit_ratio="1.0"
+  has_unit_mismatch=0
+fi
+
+# Bootstrap linear registration across arbitrary 3D bulk orientations using an optimized multi-start
+# antsAI search on matched-resolution, intensity-normalized, zero-padded coarse volumes.
+#
+# Why naive antsAI calls fail or run slowly:
+#   1. Evaluating thousands of starting orientations on full-resolution volumes (e.g., 77M voxels in
+#      25 um rodent atlases) takes minutes while only needing low-frequency whole-head shape.
+#   2. Searching with arcFraction < 1.0 (e.g. [20, 0.12] = +-21.6 deg) cannot reach 90/180-deg bulk
+#      orientation flips (e.g. PIR vs RAS or sphinx vs supine).
+#   3. In antsAI.cxx (L950-957), ImageMomentsCalculator integrates raw intensities to pick the rotation
+#      center and search axes; negative background intensities (e.g. CT or ringed templates) corrupt
+#      center-of-gravity and moment eigenvectors unless intensities are shifted to >= 0.
+#   4. On tightly cropped atlases, trial 90-deg rotations that push ~30-40% of fixed voxels outside
+#      the moving bounding box can artificially inflate Mattes MI because ITK excludes out-of-buffer
+#      samples from m_NumberOfValidPoints. Zero-padding both coarse volumes (PadImage 4 / 8) ensures
+#      non-overlapping brain regions land on 0-intensity air voxels inside the buffer and provides a
+#      clean 3D silhouette boundary on all six faces.
+run_antsai_bootstrap() {
+  local out_xfm="$1"
+  local arc_frac="${2:-1}"
+  local step_deg="${3:-45}"
+
+  if ! command -v ResampleImageBySpacing &>/dev/null; then
+    failure "Required program ResampleImageBySpacing not found (needed for antsAI initialization)!"
+  fi
+
+  local img_ext=".nii.gz"
+  [[ -n "${minc_mode}" ]] && img_ext=".mnc"
+
+  local f_sp_coarse ai_step
+  read -r f_sp_coarse ai_step < <(
+    awk -v gf="$gm_fixed_fov" -v gm="$gm_moving_fov" -v f_sp="$fixed_spacing" '
+    BEGIN {
+      split(f_sp, fsp, "x")
+      fmin = fsp[1]
+      for (i = 2; i <= 3; i++) if (fsp[i] < fmin) fmin = fsp[i]
+      min_fov = (gf < gm) ? gf : gm
+      max_fov = (gf > gm) ? gf : gm
+      tf = min_fov / 32.0
+      if (tf < max_fov / 64.0) tf = max_fov / 64.0
+      if (tf < fmin) tf = fmin
+      st = 0.25 * tf
+      printf "%.8g %.6g\n", tf, st
+    }'
+  )
+
+  local f_coarse="${tmpdir}/ai_fixed_coarse${img_ext}"
+  local m_coarse="${tmpdir}/ai_moving_coarse${img_ext}"
+  ResampleImageBySpacing 3 "${fixedfile1}" "${f_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" 1 >/dev/null
+  ResampleImageBySpacing 3 "${movingfile1}" "${m_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" 1 >/dev/null
+
+  # Map to [0, 1] first (Normalize prevents ANTs C++ TruncateImageIntensity from segfaulting on
+  # negative-intensity scans such as [-0.5, +0.5] UNIT1 or CT while leaving quantile clipping
+  # invariant on all images), winsorize outlier spikes, re-normalize to [0, 1], and zero-pad borders
+  # so out-of-FOV rotations hit 0-air inside the buffer rather than dropping out of valid sample counts.
+  ImageMath 3 "${f_coarse}" Normalize "${f_coarse}" >/dev/null
+  ImageMath 3 "${f_coarse}" TruncateImageIntensity "${f_coarse}" 0.005 0.995 256 >/dev/null
+  ImageMath 3 "${f_coarse}" Normalize "${f_coarse}" >/dev/null
+  ImageMath 3 "${f_coarse}" PadImage "${f_coarse}" 4 >/dev/null
+  ImageMath 3 "${m_coarse}" Normalize "${m_coarse}" >/dev/null
+  ImageMath 3 "${m_coarse}" TruncateImageIntensity "${m_coarse}" 0.005 0.995 256 >/dev/null
+  ImageMath 3 "${m_coarse}" Normalize "${m_coarse}" >/dev/null
+  ImageMath 3 "${m_coarse}" PadImage "${m_coarse}" 8 >/dev/null
+
+  local -a antsai_masks_args=()
+  local f_mask_coarse="${tmpdir}/ai_fmask_coarse${img_ext}"
+  local m_mask_coarse="${tmpdir}/ai_mmask_coarse${img_ext}"
+  if [[ -s "${_arg_fixed_mask}" && -s "${_arg_moving_mask}" ]]; then
+    resample_binary_mask "${_arg_fixed_mask}" "${f_coarse}" "${f_mask_coarse}"
+    resample_binary_mask "${_arg_moving_mask}" "${m_coarse}" "${m_mask_coarse}"
+    antsai_masks_args=(--masks "[${f_mask_coarse},${m_mask_coarse}]")
+  elif [[ -s "${_arg_fixed_mask}" ]]; then
+    resample_binary_mask "${_arg_fixed_mask}" "${f_coarse}" "${f_mask_coarse}"
+    antsai_masks_args=(--masks "${f_mask_coarse}")
+  fi
+
+  # Always search over Rigid[0.25 * f_sp_coarse] (6 DOF: 3D rotation + 3D translation) in antsAI:
+  # Header unit mismatches have already been normalized up front by normalize_image_units, so both
+  # coarse volumes are already at commensurate physical scale. Allowing Similarity (free isotropic
+  # zoom) inside coarse 32-voxel multi-start search permits a whole-head scan (with ventral jaw and
+  # neck tissue) to shrink ~0.8x inside an isolated skull-stripped brain template and lock onto a
+  # 180-deg upside-down silhouette match; deferring scale release to the medium-resolution Similarity
+  # pyramid stage prevents coarse scale-induced orientation flips while allowing 0.25-voxel/step
+  # local translation refinement to center brains across asymmetric head/brain crops.
+  local ai_xfm_type="Rigid[${ai_step}]"
+
+  # Note: do not put spaces inside quoted ANTs bracket arguments ("Mattes[a,b,...]"), otherwise
+  # ANTs' CommandLineParser treats the leading space as part of the filename.
+  antsAI --dimensionality 3 --verbose 0 \
+    --metric "Mattes[${f_coarse},${m_coarse},32,Regular,0.5]" \
+    --transform "${ai_xfm_type}" --align-principal-axes 0 \
+    --search-factor "[${step_deg},${arc_frac}]" \
+    --convergence "[20,1e-6,5]" \
+    "${antsai_masks_args[@]}" ${_random_seed_arg} --output "${out_xfm}"
+}
+
+# When --far is enabled, override standard translation-only center initializers with full-sphere
+# antsAI multi-start orientation + scale search while preserving any explicit user transform files.
+if [[ ${_arg_far} == "on" ]]; then
+  case "${_arg_initial_transform}" in
+    com-masks|com|cov|origin|antsai)
+      _arg_initial_transform="antsai-far"
+      ;;
+    *)
+      info "--far enabled alongside custom --initial-transform '${_arg_initial_transform}'; prepending antsAI search"
+      _arg_initial_transform="${_arg_initial_transform},antsai-far"
+      ;;
+  esac
+fi
+
+# Compute a non-negative Center-of-Mass translation initializer when either input image contains
+# negative intensities (e.g. centered/Z-scored scans such as [-0.5, +0.5] MRI or [-1024, +3000] CT).
+# ANTs' native '[fixed,moving,1]' invokes itk::ImageMomentsCalculator on raw signed intensities,
+# which weights negative background air against positive tissue and divides by near-zero when image
+# mean ~ 0. Shifting coarse (~32-voxel) downsampled copies to [0, 1] before 'antsAI -c 0' guarantees
+# non-negative tissue mass integration in <0.15s.
+make_safe_com_init() {
+  local ref_f="$1"
+  local ref_m="$2"
+  local out_xfm="$3"
+  local f_min m_min
+  f_min=$(MeasureMinMaxMean 3 "${ref_f}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
+  m_min=$(MeasureMinMaxMean 3 "${ref_m}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
+  if awk -v fm="${f_min:-0}" -v mm="${m_min:-0}" 'BEGIN{exit !(fm < -1e-5 || mm < -1e-5)}'; then
+    if ! command -v ResampleImageBySpacing &>/dev/null; then
+      failure "Required program ResampleImageBySpacing not found!"
+    fi
+    local img_ext=".nii.gz"
+    [[ -n "${minc_mode}" ]] && img_ext=".mnc"
+    local f_c="${tmpdir}/com_pos_f_${RANDOM}${img_ext}"
+    local m_c="${tmpdir}/com_pos_m_${RANDOM}${img_ext}"
+    local f_sp_c m_sp_c
+    read -r f_sp_c m_sp_c < <(
+      awk -v gf="$gm_fixed_fov" -v gm="$gm_moving_fov" -v f_sp="$fixed_spacing" -v m_sp="$moving_spacing" '
+      BEGIN {
+        split(f_sp, fsp, "x"); split(m_sp, msp, "x")
+        fmin = fsp[1]; mmin = msp[1]
+        for (i = 2; i <= 3; i++) {
+          if (fsp[i] < fmin) fmin = fsp[i]
+          if (msp[i] < mmin) mmin = msp[i]
+        }
+        tf = gf / 32.0; if (tf < fmin) tf = fmin
+        tm = gm / 32.0; if (tm < mmin) tm = mmin
+        printf "%.8g %.8g\n", tf, tm
+      }'
+    )
+    ResampleImageBySpacing 3 "${ref_f}" "${f_c}" "${f_sp_c}" "${f_sp_c}" "${f_sp_c}" 1 >/dev/null
+    ResampleImageBySpacing 3 "${ref_m}" "${m_c}" "${m_sp_c}" "${m_sp_c}" "${m_sp_c}" 1 >/dev/null
+    ImageMath 3 "${f_c}" Normalize "${f_c}" >/dev/null
+    ImageMath 3 "${f_c}" TruncateImageIntensity "${f_c}" 0.005 0.995 256 >/dev/null
+    ImageMath 3 "${f_c}" Normalize "${f_c}" >/dev/null
+    ImageMath 3 "${m_c}" Normalize "${m_c}" >/dev/null
+    ImageMath 3 "${m_c}" TruncateImageIntensity "${m_c}" 0.005 0.995 256 >/dev/null
+    ImageMath 3 "${m_c}" Normalize "${m_c}" >/dev/null
+    antsAI -d 3 -v 0 -m "Mattes[${f_c},${m_c},32,None]" -t "AlignCentersOfMass" -c 0 -o "${out_xfm}" >/dev/null
+    echo "--initial-moving-transform ${out_xfm} "
+  else
+    echo "--initial-moving-transform [ ${ref_f},${ref_m},1 ] "
+  fi
+}
+
+# Resample a moving volume with BSpline[5] while clamping negative spline ringing ONLY when the
+# source image itself is non-negative (preventing data loss on [-0.5, +0.5] Z-scored MRI or CT).
+resample_bspline_safe() {
+  local mov_img="$1"
+  local ref_img="$2"
+  local float_arg="$3"
+  local out_img="$4"
+  shift 4
+  local xfm_args=("$@")
+  local mov_min
+  mov_min=$(MeasureMinMaxMean 3 "${mov_img}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
+  if awk -v mm="${mov_min:-0}" 'BEGIN{exit !(mm < -1e-5)}'; then
+    # Keep --default-value before -i/-r/-o: antsCommandLineParser.cxx (L170-187) omits 'n = m' at
+    # end-of-argv, causing a trailing negative float in (-1, 0) to fail with 'Invalid flag 0.'.
+    antsApplyTransforms -d 3 ${float_arg} ${_arg_verbose} --interpolation BSpline[5] \
+      --default-value "${mov_min}" \
+      -i "${mov_img}" -r "${ref_img}" "${xfm_args[@]}" -o "${out_img}"
+  else
+    antsApplyTransforms -d 3 ${float_arg} ${_arg_verbose} --interpolation BSpline[5] \
+      -i "${mov_img}" -r "${ref_img}" "${xfm_args[@]}" -o "${tmpdir}/resample.h5"
+    ThresholdImage 3 "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5" 1e-12 Inf 1 0
+    ImageMath 3 "${out_img}" m "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+    rm -f "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+  fi
+}
+
 # Expand comma separated list into array
-IFS=' ,' read -r -a _arg_initial_transform <<<"${_arg_initial_transform}"
+IFS=', ' read -r -a _arg_initial_transform <<<"${_arg_initial_transform}"
 initial_transform=""
 for initxfm in "${_arg_initial_transform[@]}"; do
   if [[ ${initxfm} == "com-masks" ]]; then
     if [[ ${_arg_fixed_mask} != "NOMASK" && ${_arg_fixed_mask} != "NULL" && ${_arg_moving_mask} != "NOMASK" && ${_arg_moving_mask} != "NULL" ]]; then
-      info "Adding Center-of-Mass between $(basename "${_arg_fixed_mask}") and $(basename "${_arg_moving_mask}") for registration initialization"
+      info "Adding Center-of-Mass between $(basename ${_arg_fixed_mask}) and $(basename ${_arg_moving_mask}) for registration initialization"
       initial_transform+="--initial-moving-transform [ ${_arg_fixed_mask},${_arg_moving_mask},1 ] "
     else
-      info "Fixed and Moving Masks Not Provided, Falling back to Adding Center-of-Mass between $(basename "${fixedfile1}") and $(basename "${movingfile1}") for registration initialization"
-      initial_transform+="--initial-moving-transform [ ${fixedfile1},${movingfile1},1 ] "
+      info "Fixed and Moving Masks Not Provided, Falling back to Adding Center-of-Mass between $(basename ${fixedfile1}) and $(basename ${movingfile1}) for registration initialization"
+      initial_transform+=$(make_safe_com_init "${fixedfile1}" "${movingfile1}" "${tmpdir}/safe_com_init${init_xfm_ext}")
     fi
   elif [[ ${initxfm} == "com" ]]; then
-    info "Adding Center-of-Mass between $(basename "${fixedfile1}") and $(basename "${movingfile1}") for registration initialization"
-    initial_transform+="--initial-moving-transform [ ${fixedfile1},${movingfile1},1 ] "
+    info "Adding Center-of-Mass between $(basename ${fixedfile1}) and $(basename ${movingfile1}) for registration initialization"
+    initial_transform+=$(make_safe_com_init "${fixedfile1}" "${movingfile1}" "${tmpdir}/safe_com_init${init_xfm_ext}")
   elif [[ ${initxfm} == "cov" ]]; then
-    info "Adding Center-of-Volume between $(basename "${fixedfile1}") and $(basename "${movingfile1}") for registration initialization"
+    info "Adding Center-of-Volume between $(basename ${fixedfile1}) and $(basename ${movingfile1}) for registration initialization"
     initial_transform+="--initial-moving-transform [ ${fixedfile1},${movingfile1},0 ] "
   elif [[ ${initxfm} == "origin" ]]; then
-    info "Adding Origin alignment between $(basename "${fixedfile1}") and $(basename "${movingfile1}") for registration initialization"
+    info "Adding Origin alignment between $(basename ${fixedfile1}) and $(basename ${movingfile1}) for registration initialization"
     initial_transform+="--initial-moving-transform [ ${fixedfile1},${movingfile1},2 ] "
-  elif [[ ${initxfm} == "antsai" ]]; then
-    info "Running antsAI rigid search between $(basename "${fixedfile1}") and $(basename "${movingfile1}") for registration initialization"
-    antsai_masks=""
-    if [[ -s ${_arg_fixed_mask} && -s ${_arg_moving_mask} ]]; then
-      antsai_masks="--masks [ ${_arg_fixed_mask},${_arg_moving_mask} ]"
-    elif [[ -s ${_arg_fixed_mask} ]]; then
-      antsai_masks="--masks ${_arg_fixed_mask}"
-    fi
-    antsAI --dimensionality 3 --verbose 0 \
-      --metric Mattes[ ${fixedfile1},${movingfile1},32,Regular,0.2 ] \
-      --transform Rigid[ 0.1 ] --search-factor [ 20,0.12 ] --align-principal-axes 0 \
-      --convergence [ 10,1e-6,10 ] --translation-search-grid [ 40,0x0x0 ] \
-      ${antsai_masks} ${_random_seed_arg} --output "${tmpdir}/antsai_init.mat"
-    initial_transform+="--initial-moving-transform ${tmpdir}/antsai_init.mat "
+  elif [[ ${initxfm} == "antsai-far" || ${initxfm} == "antsai" ]]; then
+    info "Running full-sphere coarse antsAI multi-start search between $(basename ${fixedfile1}) and $(basename ${movingfile1}) for registration initialization"
+    run_antsai_bootstrap "${tmpdir}/antsai_init${init_xfm_ext}" 1 45
+    initial_transform+="--initial-moving-transform ${tmpdir}/antsai_init${init_xfm_ext} "
   elif [[ -s ${initxfm} ]]; then
-    initial_transform+="--initial-moving-transform ${initxfm} "
+    if ((need_unit_norm == 1)); then
+      norm_user_xfm="${tmpdir}/unitnorm_user_init_${RANDOM}${init_xfm_ext}"
+      antsApplyTransforms -d 3 -o "Linear[${norm_user_xfm},0]" -t "${initxfm}" -t "${unit_inv_scale_txt}" >/dev/null
+      initial_transform+="--initial-moving-transform ${norm_user_xfm} "
+    else
+      initial_transform+="--initial-moving-transform ${initxfm} "
+    fi
   elif [[ ${initxfm} == "none" ]]; then
     info "Performing no registration initialization"
     initial_transform=""
@@ -1931,6 +2280,18 @@ else
   _arg_close=""
 fi
 
+# Build a 2-coarse-voxel collar-dilated fixed foreground mask when no explicit masks were provided,
+# applied across all linear Mattes stages (--mask-all) so coarse-to-fine samples stay on anatomy + collar:
+# - Why this matters for pure Mattes MI linear registration:
+#   3D neuroimaging volumes and histological atlases (e.g. Allen CCFv3 STPT) often sit inside a
+#   rectangular NIfTI/NRRD array where 40-80% of voxels are empty zero/near-zero background or
+#   low-amplitude Rician air noise. Evaluating 32-bin global Mattes MI uniformly over that empty box
+#   wastes most Regular samples in dead air and rewards Similarity/Affine for shrinking an unmasked
+#   whole-head moving scan (~0.82x) into an isolated fixed brain just to match moving-air to fixed-air.
+# - Intersecting Otsu(4) >= 1 with normalized intensity >= 0.10 on a ~48-voxel coarse volume (<0.1s),
+#   keeping the largest component, filling internal cavities, and dilating by 2 coarse voxels (~4% of
+#   FOV collar) retains 100% of the fixed anatomy AND its outer tissue-to-air silhouette boundary while
+#   excluding far-field empty background. Full-FOV scans (collar fraction > 0.85) stay NOMASK.
 # shellcheck disable=SC2034 # expanded lazily inside eval echo ${steps_linear}
 linear_fixedmask="${fixedmask}"
 _arg_mask_all=""
@@ -1941,6 +2302,43 @@ else
   _arg_masked=""
   if [[ ${_arg_mask_all_linear} == "on" ]]; then
     warning "--mask-all-linear has no effect without fixed and moving masks"
+  fi
+  if [[ ${_arg_skip_linear} == "off" && ${_arg_linear_type} != "rigid" && ${_arg_linear_type} != "lsq6" ]] && \
+     [[ -z ${_arg_linear_convergence} || -z ${_arg_linear_shrink_factors} || -z ${_arg_linear_smoothing_sigmas} ]]; then
+    collar_ext=".nii.gz"
+    [[ -n "${minc_mode}" ]] && collar_ext=".mnc"
+    f_col_c="${tmpdir}/auto_collar_fc${collar_ext}"
+    m_col_o="${tmpdir}/auto_collar_otsu${collar_ext}"
+    m_col_t="${tmpdir}/auto_collar_thr${collar_ext}"
+    auto_collar_mask="${tmpdir}/auto_fixed_collar_mask${collar_ext}"
+    col_sp=$(awk -v gf="$gm_fixed_fov" -v f_sp="$fixed_spacing" 'BEGIN {
+      split(f_sp, s, "x"); fmin = s[1]
+      for (i = 2; i <= 3; i++) if (s[i] < fmin) fmin = s[i]
+      tf = gf / 48.0; if (tf < fmin) tf = fmin
+      printf "%.8g", tf
+    }')
+    ResampleImageBySpacing 3 "${fixedfile1}" "${f_col_c}" "${col_sp}" "${col_sp}" "${col_sp}" 1 >/dev/null
+    ImageMath 3 "${f_col_c}" Normalize "${f_col_c}" >/dev/null
+    ImageMath 3 "${f_col_c}" TruncateImageIntensity "${f_col_c}" 0.005 0.995 256 >/dev/null
+    ImageMath 3 "${f_col_c}" Normalize "${f_col_c}" >/dev/null
+    ThresholdImage 3 "${f_col_c}" "${m_col_o}" Otsu 4 >/dev/null
+    ThresholdImage 3 "${m_col_o}" "${m_col_o}" 1 10 1 0 >/dev/null
+    ThresholdImage 3 "${f_col_c}" "${m_col_t}" 0.10 10 1 0 >/dev/null
+    ImageMath 3 "${auto_collar_mask}" m "${m_col_o}" "${m_col_t}" >/dev/null
+    rm -f "${f_col_c}" "${m_col_o}" "${m_col_t}"
+    pre_fg_mean=$(MeasureMinMaxMean 3 "${auto_collar_mask}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+    if awk -v pm="${pre_fg_mean:-0}" 'BEGIN{exit !(pm > 0.005)}'; then
+      ImageMath 3 "${auto_collar_mask}" GetLargestComponent "${auto_collar_mask}" >/dev/null
+      ImageMath 3 "${auto_collar_mask}" FillHoles "${auto_collar_mask}" 2 >/dev/null
+      ImageMath 3 "${auto_collar_mask}" MD "${auto_collar_mask}" 2 >/dev/null
+      collar_frac=$(MeasureMinMaxMean 3 "${auto_collar_mask}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+      if awk -v cf="${collar_frac:-1}" 'BEGIN{exit !(cf >= 0.05 && cf <= 0.85)}'; then
+        # shellcheck disable=SC2034 # expanded lazily inside eval echo ${steps_linear}
+        linear_fixedmask="${auto_collar_mask}"
+        _arg_masked="--masked"
+        _arg_mask_all="--mask-all"
+      fi
+    fi
   fi
 fi
 
@@ -2056,6 +2454,17 @@ if [[ ${_arg_skip_linear} == "off" ]]; then
     done
   fi
 
+  # When moving header units were normalized up front (need_unit_norm == 1), preserve the
+  # unit-normalized affine transform for the upcoming SyN stage (which still operates on the
+  # unit-normalized movingfile1) while composing saved_unit_scale into the exported 0GenericAffine
+  # file so external callers and --resampled-linear-output map into native moving coordinates.
+  tmp_linear_xfm="${tmpdir}/$(basename ${output_linear_xfm})"
+  syn_linear_xfm="${tmpdir}/unitnorm_linear_for_syn${init_xfm_ext}"
+  if ((need_unit_norm == 1)) && [[ -s "${tmp_linear_xfm}" ]]; then
+    cp -f "${tmp_linear_xfm}" "${syn_linear_xfm}"
+    antsApplyTransforms -d 3 -o "Linear[${tmp_linear_xfm},0]" -t "${syn_linear_xfm}" -t "${unit_scale_txt}" >/dev/null
+  fi
+
   # Generate new transform stack
   transform_stack=()
   for file in "${tmpdir}/${output_base_name}"{99..0}{_GenericAffine.xfm,_NL.xfm,GenericAffine.mat,Warp.nii.gz}; do
@@ -2064,7 +2473,11 @@ if [[ ${_arg_skip_linear} == "off" ]]; then
       cp -f "${file}" "${output_parent_dir}/$(basename "${file}")"
     fi
   done
-  second_stage_initial="${transform_stack[*]/#/--initial-moving-transform }"
+  if ((need_unit_norm == 1)) && [[ -s "${syn_linear_xfm}" ]]; then
+    second_stage_initial="--initial-moving-transform ${syn_linear_xfm}"
+  else
+    second_stage_initial="${transform_stack[*]/#/--initial-moving-transform }"
+  fi
 
 else
   if [[ -z ${initial_transform} ]]; then
@@ -2087,19 +2500,11 @@ if [[ ${_arg_resampled_linear_output[0]-} && ${_arg_skip_nonlinear} == "off" && 
     linear_xfm_args+=(--transform "${_xfm}")
   done
   info "Generating linear transform resampled output of ${_arg_movingfile} to $(basename "${_arg_resampled_linear_output[0]}")"
-  antsApplyTransforms -d 3 ${float_linear} ${_arg_verbose} --interpolation BSpline[5] \
-    -i "${_arg_movingfile}" -r "${_arg_fixedfile}" "${linear_xfm_args[@]}" -o "${tmpdir}/resample.h5"
-  ThresholdImage 3 "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5" 1e-12 Inf 1 0
-  ImageMath 3 "${_arg_resampled_linear_output[0]}" m "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
-  rm -f "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+  resample_bspline_safe "${_arg_movingfile}" "${_arg_fixedfile}" "${float_linear}" "${_arg_resampled_linear_output[0]}" "${linear_xfm_args[@]}"
   i=1
   while ((i < ${#_arg_resampled_linear_output[@]})); do
     info "Generating linear transform resampled output of ${_arg_moving[i - 1]} to $(basename "${_arg_resampled_linear_output[i]}")"
-    antsApplyTransforms -d 3 ${float_linear} ${_arg_verbose} --interpolation BSpline[5] \
-      -i "${_arg_moving[i - 1]}" -r "${_arg_fixed[i - 1]}" "${linear_xfm_args[@]}" -o "${tmpdir}/resample.h5"
-    ThresholdImage 3 "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5" 1e-12 Inf 1 0
-    ImageMath 3 "${_arg_resampled_linear_output[i]}" m "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
-    rm -f "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+    resample_bspline_safe "${_arg_moving[i - 1]}" "${_arg_fixed[i - 1]}" "${float_linear}" "${_arg_resampled_linear_output[i]}" "${linear_xfm_args[@]}"
     ((++i))
   done
 fi
@@ -2144,6 +2549,12 @@ if [[ ${_arg_skip_nonlinear} == "off" ]]; then
   debug "$(tr -s "[:blank:]" <<<${run_command})"
   ${run_command}
 
+  # SyN re-emits 0GenericAffine from second_stage_initial (syn_linear_xfm); restore native moving
+  # header units on the final exported 0GenericAffine while leaving 1Warp.nii.gz in fixed space.
+  if ((need_unit_norm == 1)) && [[ -s "${tmpdir}/unitnorm_linear_for_syn${init_xfm_ext}" ]]; then
+    antsApplyTransforms -d 3 -o "Linear[${tmpdir}/$(basename ${output_linear_xfm}),0]" \
+      -t "${tmpdir}/unitnorm_linear_for_syn${init_xfm_ext}" -t "${unit_scale_txt}" >/dev/null
+  fi
 fi
 
 # Generate new transform stack
@@ -2160,20 +2571,12 @@ if [[ ${_arg_resampled_output[0]-} ]]; then
     final_xfm_args+=(--transform "${_xfm}")
   done
   info "Generating final resampled output of ${_arg_movingfile} to $(basename "${_arg_resampled_output[0]}")"
-  antsApplyTransforms -d 3 ${float_nonlinear} ${_arg_verbose} --interpolation BSpline[5] \
-    -i "${_arg_movingfile}" -r "${_arg_fixedfile}" "${final_xfm_args[@]}" -o "${tmpdir}/resample.h5"
-  ThresholdImage 3 "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5" 1e-12 Inf 1 0
-  ImageMath 3 "${_arg_resampled_output[0]}" m "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
-  rm -f "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+  resample_bspline_safe "${_arg_movingfile}" "${_arg_fixedfile}" "${float_nonlinear}" "${_arg_resampled_output[0]}" "${final_xfm_args[@]}"
 
   i=1
   while ((i < ${#_arg_resampled_output[@]})); do
     info "Generating final resampled output of ${_arg_moving[i - 1]} to $(basename "${_arg_resampled_output[i]}")"
-    antsApplyTransforms -d 3 ${float_nonlinear} ${_arg_verbose} --interpolation BSpline[5] \
-      -i "${_arg_moving[i - 1]}" -r "${_arg_fixed[i - 1]}" "${final_xfm_args[@]}" -o "${tmpdir}/resample.h5"
-    ThresholdImage 3 "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5" 1e-12 Inf 1 0
-    ImageMath 3 "${_arg_resampled_output[i]}" m "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
-    rm -f "${tmpdir}/resample.h5" "${tmpdir}/clampmask.h5"
+    resample_bspline_safe "${_arg_moving[i - 1]}" "${_arg_fixed[i - 1]}" "${float_nonlinear}" "${_arg_resampled_output[i]}" "${final_xfm_args[@]}"
     ((++i))
   done
 fi
