@@ -1,0 +1,7 @@
+RESEARCH_REPORT.md
+tough_data/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.vscode/
+
