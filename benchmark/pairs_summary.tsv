@@ -59,7 +59,7 @@ macaque	q_ds004620	xcontrast	core	none	2
 macaque	q_ds004620	xcontrast	full	none	6
 macaque	q_madi700	dwi2struct	core	none	3
 macaque	q_madi700	dwi2struct	full	none	14
-macaque	q_madi700	dwi2struct	smoke	scanner_space	1
+macaque	q_madi700	dwi2struct	smoke	none	1
 macaque	q_madi700	inter	core	mask_dice	4
 macaque	q_madi700	inter	full	mask_dice	12
 macaque	q_madi700	template	core	mask_dice	4
