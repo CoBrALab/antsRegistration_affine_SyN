@@ -223,6 +223,22 @@ def _box(r):
     return pts.min(0), pts.max(0)
 
 
+# Datasets / targets with non-standard bulk axis orientations in their distributed headers
+# (see README "Known issues, as distributed"), requiring --far (antsAI full-sphere search)
+# whenever paired across orientation conventions:
+#   - m_allen_ccf: NRRD in PIR axis order with identity direction matrix
+#   - m_ben_t2: 2D coronal slices with AP/IS axes swapped relative to RAS mouse templates
+#   - q_ds003989: T1w acquired in sphinx position with HFS identity header (differs from NMTv2 & BOLD)
+#   - q_ds004620: T1w has sform_code=0 (180-deg inverted vs NMTv2 and vs same-session TOF-MRA angio)
+def _needs_far(ptype, m, f):
+    mds, fds = m["dataset_id"], f["dataset_id"]
+    if "m_allen_ccf" in (mds, fds) and mds != fds:
+        return True
+    if "m_ben_t2" in (mds, fds) and mds != fds:
+        return True
+    if "q_ds003989" in (mds, fds) and ptype in ("template", "func2struct"):
+        return True
+    return "q_ds004620" in (mds, fds) and ptype in ("template", "xcontrast")
 # Images whose scanner-frame geometry is in doubt (checked by hand; see README).
 SUSPECT_FRAME = {
     # Only MADI T2w stored with qform/sform code 1 (others: code 2), x axis opposite to the
@@ -306,9 +322,14 @@ def build(data_dir, bench_dir):
         if ptype == "xcontrast" and not same_session:
             notes = "; ".join(x for x in (notes, "different sessions: scanner space is not a reference") if x)
             args = args or "--linear-type rigid --skip-nonlinear"
+        far = _needs_far(ptype, m, f)
         if not args:
-            args = {"xcontrast": "--linear-type rigid --skip-nonlinear --close",
-                    "longitudinal": "--linear-type rigid --skip-nonlinear"}.get(ptype, "")
+            if ptype == "xcontrast":
+                args = "--linear-type rigid --skip-nonlinear" + ("" if far else " --close")
+            elif ptype == "longitudinal":
+                args = "--linear-type rigid --skip-nonlinear"
+        if far and "--far" not in args:
+            args = f"{args} --far".strip()
         pairs.append({
             "pair_type": ptype, "species": m["species"], "dataset_id": m["dataset_id"],
             "moving": mov, "fixed": fix, "moving_extra": mextra, "fixed_extra": fextra,
