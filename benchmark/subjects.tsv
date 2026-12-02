@@ -1,0 +1,199 @@
+dataset_id	subject	split	reason
+c_bminds_na216	i022	tune	hash order
+c_bminds_na216	i028	test	fMRI/DWI -> structural (beyond cap)
+c_bminds_na216	i029	test	fMRI/DWI -> structural (beyond cap)
+c_bminds_na216	i042	tune	fMRI/DWI -> structural (beyond cap)
+c_bminds_na216	i053	tune	hash order
+c_bminds_na216	i062	test	hash order
+c_bminds_na216	i064	tune	fMRI/DWI -> structural (beyond cap)
+c_bminds_na216	i096	test	hash order
+c_bminds_na216	i104	test	hash order
+c_bminds_na216	i105	test	hash order
+c_bminds_na216	i118	tune	hash order
+c_bminds_na216	i119	tune	hash order
+c_bminds_na216	i124	tune	hash order
+c_bminds_na216	i131	tune	hash order
+c_bminds_na216	i165	tune	fMRI/DWI -> structural (beyond cap)
+h_afids_lhscpd	103	tune	trusted ground truth
+h_afids_lhscpd	106	tune	trusted ground truth
+h_afids_lhscpd	113	test	trusted ground truth
+h_afids_lhscpd	120	test	trusted ground truth
+h_afids_lhscpd	128	tune	trusted ground truth
+h_afids_lhscpd	138	tune	trusted ground truth
+h_afids_lhscpd	141	tune	trusted ground truth
+h_afids_lhscpd	147	test	trusted ground truth
+h_afids_lhscpd	151	test	trusted ground truth
+h_afids_lhscpd	158	tune	trusted ground truth
+h_afids_snsx	C001	tune	trusted ground truth
+h_afids_snsx	C006	test	trusted ground truth
+h_afids_snsx	C008	tune	trusted ground truth
+h_afids_snsx	C013	test	trusted ground truth
+h_afids_snsx	C016	tune	trusted ground truth
+h_afids_snsx	C020	tune	trusted ground truth
+h_afids_snsx	C024	tune	trusted ground truth
+h_afids_snsx	C025	tune	trusted ground truth
+h_afids_snsx	C030	test	trusted ground truth
+h_afids_snsx	C032	test	trusted ground truth
+h_cerebrum7t	025	tune	all subjects kept
+h_cerebrum7t	045	tune	all subjects kept
+h_cerebrum7t	075	test	all subjects kept
+h_exvivo100um	EXC004	test	all subjects kept
+h_ixi	IXI014	tune	stratum HH
+h_ixi	IXI106	tune	stratum Guys
+h_ixi	IXI122	tune	stratum Guys
+h_ixi	IXI238	test	stratum IOP
+h_ixi	IXI307	test	stratum IOP
+h_ixi	IXI348	tune	stratum Guys
+h_ixi	IXI434	test	stratum IOP
+h_ixi	IXI499	tune	stratum Guys
+h_ixi	IXI598	test	stratum HH
+h_ixi	IXI601	tune	stratum HH
+h_mindboggle101	MMRR-21-6	test	trusted ground truth
+h_mindboggle101	NKI-RS-22-1	tune	trusted ground truth
+h_mindboggle101	NKI-RS-22-12	tune	trusted ground truth
+h_mindboggle101	NKI-RS-22-15	tune	trusted ground truth
+h_mindboggle101	NKI-RS-22-20	tune	trusted ground truth
+h_mindboggle101	NKI-TRT-20-18	test	trusted ground truth
+h_mindboggle101	NKI-TRT-20-19	tune	trusted ground truth
+h_mindboggle101	NKI-TRT-20-3	tune	trusted ground truth
+h_mindboggle101	NKI-TRT-20-4	test	trusted ground truth
+h_mindboggle101	Twins-2-2	test	trusted ground truth
+h_nimh_hv	ON00400	tune	hash order
+h_nimh_hv	ON02747	tune	hash order
+h_nimh_hv	ON04111	tune	hash order
+h_nimh_hv	ON05311	test	hash order
+h_nimh_hv	ON06910	tune	hash order
+h_nimh_hv	ON08710	tune	hash order
+h_nimh_hv	ON08760	test	hash order
+h_nimh_hv	ON08792	test	hash order
+h_nimh_hv	ON09474	test	hash order
+h_nimh_hv	ON09681	tune	hash order
+h_ultracortex	29	tune	trusted ground truth
+h_ultracortex	3	test	trusted ground truth
+h_ultracortex	37	tune	trusted ground truth
+h_ultracortex	41	tune	hash order
+h_ultracortex	45	test	trusted ground truth
+h_ultracortex	69	tune	trusted ground truth
+h_ultracortex	70	test	trusted ground truth
+h_ultracortex	73	tune	trusted ground truth
+h_ultracortex	74	tune	hash order
+h_ultracortex	9	test	trusted ground truth
+m_ben_t2	mouse30	tune	hash order
+m_ben_t2	mouse31	tune	hash order
+m_ben_t2	mouse35	tune	hash order
+m_ben_t2	mouse37	tune	hash order
+m_ben_t2	mouse39	tune	hash order
+m_ben_t2	mouse40	test	hash order
+m_ben_t2	mouse41	tune	hash order
+m_ben_t2	mouse42	test	hash order
+m_ben_t2	mouse43	test	hash order
+m_ben_t2	mouse44	test	hash order
+m_camri	002	tune	stratum 0.16
+m_camri	003	test	stratum 0.16
+m_camri	006	tune	stratum 0.136052
+m_camri	007	test	stratum 0.16
+m_camri	008	tune	stratum 0.16
+m_camri	009	tune	stratum 0.16
+m_camri	010	tune	stratum 0.158812
+m_camri	012	test	stratum 0.16
+m_camri	013	test	stratum 0.16
+m_camri	016	tune	stratum 0.16
+m_neat	ex_vivo-A0	test	all subjects kept
+m_neat	ex_vivo-A1	test	all subjects kept
+m_neat	ex_vivo-A2	test	all subjects kept
+m_neat	ex_vivo-A3	tune	all subjects kept
+m_neat	ex_vivo-A4	tune	all subjects kept
+m_neat	ex_vivo-A5	test	all subjects kept
+m_neat	ex_vivo-A6	test	all subjects kept
+m_neat	ex_vivo-A7	tune	all subjects kept
+m_neat	ex_vivo-A8	tune	all subjects kept
+m_neat	ex_vivo-A9	tune	all subjects kept
+m_neat	in_vivo-A0	tune	all subjects kept
+m_neat	in_vivo-A11	test	all subjects kept
+m_neat	in_vivo-A2	tune	all subjects kept
+m_neat	in_vivo-A3	tune	all subjects kept
+m_neat	in_vivo-A4	tune	all subjects kept
+m_neat	in_vivo-A5	tune	all subjects kept
+m_neat	in_vivo-A6	test	all subjects kept
+m_neat	in_vivo-A7	tune	all subjects kept
+m_neat	in_vivo-A8	tune	all subjects kept
+m_neat	in_vivo-A9	tune	all subjects kept
+m_rest_awake	KKY921	tune	all subjects kept
+m_rest_awake	KKY922	test	all subjects kept
+m_rest_awake	SNT099	tune	all subjects kept
+m_rest_awake	SNT101	tune	all subjects kept
+m_rest_awake	SNT102	tune	all subjects kept
+m_rest_awake	SNT103	tune	all subjects kept
+m_rest_awake	SNT104	tune	all subjects kept
+q_ds003989	01	test	all subjects kept
+q_ds003989	02	tune	all subjects kept
+q_ds003989	03	tune	all subjects kept
+q_ds004620	M13B	test	all subjects kept
+q_ds004620	M14A	tune	all subjects kept
+q_ds004620	M21B	tune	all subjects kept
+q_ds004620	M27A	test	all subjects kept
+q_ds004620	M28A	tune	all subjects kept
+q_ds004620	M28B	tune	all subjects kept
+q_ds004620	M30A	tune	all subjects kept
+q_ds004620	M30B	tune	all subjects kept
+q_madi700	m01	test	all subjects kept
+q_madi700	m02	tune	all subjects kept
+q_madi700	m03	tune	all subjects kept
+q_madi700	m04	test	all subjects kept
+q_madi700	m05	tune	all subjects kept
+q_madi700	m06	test	all subjects kept
+q_madi700	m07	test	all subjects kept
+q_madi700	m08	tune	all subjects kept
+q_madi700	m09	tune	all subjects kept
+q_mircen_macset	MAC01	tune	all subjects kept
+q_mircen_macset	MAC02	tune	all subjects kept
+q_mircen_macset	MAC03	test	all subjects kept
+q_mircen_macset	MAC04	test	all subjects kept
+q_mircen_macset	MAC05	tune	all subjects kept
+q_mircen_macset	MAC06	test	all subjects kept
+q_mircen_macset	MAC07	test	all subjects kept
+q_mircen_macset	MAC08	tune	all subjects kept
+q_mircen_macset	MAC09	test	all subjects kept
+q_mircen_macset	MAC10	tune	all subjects kept
+q_sbri	032290	tune	hash order
+q_sbri	032292	test	hash order
+q_sbri	032293	tune	hash order
+q_sbri	032295	tune	hash order
+q_sbri	032297	test	hash order
+q_sbri	032298	test	hash order
+q_sbri	032300	tune	hash order
+q_sbri	032301	tune	hash order
+q_sbri	032306	test	hash order
+q_sbri	032309	tune	hash order
+q_sbri	032310	test	fMRI/DWI -> structural (beyond cap)
+q_sbri	032311	test	fMRI/DWI -> structural (beyond cap)
+r_camri	034	tune	stratum 1
+r_camri	045	tune	stratum 0.200064
+r_camri	051	tune	stratum 0.210106
+r_camri	069	test	stratum 0.216763
+r_camri	073	tune	stratum 0.2
+r_camri	074	test	stratum 0.199289
+r_camri	092	tune	stratum 0.208407
+r_camri	105	tune	stratum 0.192916
+r_camri	107	test	stratum 0.178508
+r_camri	116	test	stratum 0.179719
+r_multirat	0101402	tune	stratum T2:3d-rare
+r_multirat	0101508	test	stratum T2:rare
+r_multirat	0102003	tune	stratum T1:bssfp
+r_multirat	0102106	tune	stratum T1:mp2rage
+r_multirat	0102305	tune	stratum T1:turborare
+r_multirat	0103000	tune	stratum T1:rare
+r_multirat	0104708	test	stratum T2:flash
+r_multirat	0104903	test	stratum T2:turborare
+r_multirat	0106201	tune	stratum T1:flash
+r_multirat	0106500	test	stratum T2:fisp
+r_standardrat	300309	test	stratum 3003
+r_standardrat	300601	tune	stratum 3006
+r_standardrat	301009	tune	stratum 3010
+r_standardrat	301100	tune	stratum 3011
+r_standardrat	301209	tune	stratum 3012
+r_standardrat	301603	test	header stress: ITK cannot read
+r_standardrat	301606	tune	header stress: ITK cannot read
+r_standardrat	301900	test	stratum 3019
+r_standardrat	302005	tune	stratum 3020
+r_standardrat	302103	test	stratum 3021
