@@ -27,7 +27,8 @@ The following ANTs tools must be available in your PATH:
 - `ImageMath`
 - `MeasureMinMaxMean`
 - `PrintHeader`
-- `ResampleImageBySpacing`
+- `ResampleImage`
+- `SmoothImage`
 - `ThresholdImage`
 - `antsAI`
 - `antsApplyTransforms`

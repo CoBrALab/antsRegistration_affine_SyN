@@ -653,6 +653,14 @@ function debug() {
 function calc() { awk "BEGIN{ printf $* }"; }
 function round() { awk "BEGIN{ printf \"%.0f\", ($*) }"; }
 
+# Return true signed "<min> <max>" of an image via PrintHeader.
+# ANTs' MeasureMinMaxMean compares absolute magnitudes (fabs), reporting near-zero Min and negative
+# Max on zero-crossing signed images such as [-0.5, +0.5] MP2RAGE UNIT1 or [-1000, +3000] CT.
+image_min_max() {
+  local img="$1"
+  PrintHeader "${img}" | sed -n 's/.*Intensity Range[[:space:]]*:[[:space:]]*\[\([^,]*\),[[:space:]]*\([^]]*\)\].*/\1 \2/p' | head -n 1
+}
+
 # Compute data-driven Mattes Mutual Information joint-histogram bin counts per shrink level.
 #
 # Intent:
@@ -688,9 +696,9 @@ compute_mi_bins() {
 
     local out max min sd dims sp
     out=$(MeasureMinMaxMean 3 "$fixed")
-    max=$(echo "$out" | sed -n 's/.*Max : \[\([^]]*\)\].*/\1/p')
-    min=$(echo "$out" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
-    sd=$(echo  "$out" | sed -n 's/.*SD : \([0-9.eE+-]*\).*/\1/p')
+    sd=$(echo "$out" | sed -n 's/.*SD : \([0-9.eE+-]*\).*/\1/p')
+    read -r min max < <(image_min_max "$fixed") || true
+    min=${min:-0}; max=${max:-1}
 
     dims=$(PrintHeader "$fixed" 2)
     sp=$(PrintHeader "$fixed" 1)
@@ -1682,7 +1690,8 @@ fi
 # Preflight check for required programs
 for program in ImageMath \
   MeasureMinMaxMean \
-  ResampleImageBySpacing \
+  ResampleImage \
+  SmoothImage \
   ThresholdImage antsAI \
   antsApplyTransforms \
   antsRegistration \
@@ -1825,8 +1834,9 @@ resample_binary_mask() {
   local out_mask="$3"
   local tmp_bin="${tmpdir}/bmask_src_${RANDOM}.h5"
   local tmp_lin="${tmpdir}/bmask_lin_${RANDOM}.h5"
-  local m_max
-  m_max=$(MeasureMinMaxMean 3 "${src_mask}" | sed -n 's/.*Max : \[\([^]]*\)\].*/\1/p')
+  local m_min m_max
+  read -r m_min m_max < <(image_min_max "${src_mask}") || true
+  : "${m_min:=0}"
   local thr="0.5"
   if awk -v mx="${m_max:-1}" 'BEGIN{exit !(mx > 1.0001)}'; then
     thr="1e-6"
@@ -1970,8 +1980,10 @@ normalize_image_units() {
       printf "%.10g %.10g %.10g %.10g %.10g %.10g\n", s[1]*k, s[2]*k, s[3]*k, o[1]*k, o[2]*k, o[3]*k
     }'
   )
-  SetSpacing 3 "${src_img}" "${dst_img}" "${s1}" "${s2}" "${s3}" >/dev/null
-  SetOrigin 3 "${dst_img}" "${dst_img}" "${o1}" "${o2}" "${o3}" >/dev/null
+  local sp_tmp="${tmpdir}/unitnorm_sp_${RANDOM}${unitnorm_img_ext}"
+  SetSpacing 3 "${src_img}" "${sp_tmp}" "${s1}" "${s2}" "${s3}" >/dev/null
+  SetOrigin 3 "${sp_tmp}" "${dst_img}" "${o1}" "${o2}" "${o3}" >/dev/null
+  rm -f "${sp_tmp}"
 }
 
 need_unit_norm=0
@@ -2037,6 +2049,59 @@ EOF
   has_unit_mismatch=0
 fi
 
+# Anti-aliased coarse isotropic downsampling in physical header units (mm or um).
+#
+# Why ResampleImageBySpacing ... 1 is avoided:
+#   ANTs' ResampleImageBySpacing computes smoothing sigma from the dimensionless spacing ratio
+#   ((new_sp / old_sp) - 1) and passes it directly to itk::RecursiveGaussianImageFilter::SetSigma(),
+#   which interprets sigma in physical header units rather than voxels. On preclinical rodent scans
+#   (0.03-0.10 mm -> 0.43 mm), doSmooth=1 blurs by 3.3-12 mm (FWHM ~8-28 mm, larger than the entire
+#   brain), obliterating anterior-posterior and dorsal-ventral asymmetry before antsAI, safe-CoM, or
+#   Otsu collar masking.
+#
+# Instead, compute per-axis physical Nyquist anti-aliasing sigmas:
+#   sigma_i = 0.4247 * sqrt(target_sp^2 - sp_i^2)  when target_sp > 1.05 * sp_i
+#           = 0.05 * sp_i                          otherwise (strictly > 0 for RecursiveGaussian)
+# apply SmoothImage with trailing '1' (physical spacing units), and resample via ResampleImage.
+resample_coarse_antialias() {
+  local src="$1"
+  local dst="$2"
+  local target_sp="$3"
+  local sm_ext=".nii"
+  [[ -n "${minc_mode}" ]] && sm_ext=".mnc"
+  local sm_tmp="${tmpdir}/aa_sm_${RANDOM}${sm_ext}"
+
+  local src_sp need_sm sigma_str
+  src_sp=$(PrintHeader "${src}" 1 | tr -d '[:space:]')
+  read -r need_sm sigma_str < <(
+    awk -v sp="${src_sp}" -v tgt="${target_sp}" 'BEGIN {
+      split(sp, s, "x")
+      need = 0
+      for (i = 1; i <= 3; i++) {
+        if (tgt > s[i] * 1.05) {
+          sig[i] = 0.4247 * sqrt(tgt * tgt - s[i] * s[i])
+          need = 1
+        } else {
+          sig[i] = 0.05 * s[i]
+        }
+      }
+      if (need) {
+        printf "1 %.6gx%.6gx%.6g\n", sig[1], sig[2], sig[3]
+      } else {
+        print "0 0"
+      }
+    }'
+  )
+
+  if ((need_sm == 1)); then
+    SmoothImage 3 "${src}" "${sigma_str}" "${sm_tmp}" 1 >/dev/null
+    ResampleImage 3 "${sm_tmp}" "${dst}" "${target_sp}x${target_sp}x${target_sp}" 0 0 >/dev/null
+    rm -f "${sm_tmp}"
+  else
+    ResampleImage 3 "${src}" "${dst}" "${target_sp}x${target_sp}x${target_sp}" 0 0 >/dev/null
+  fi
+}
+
 # Bootstrap linear registration across arbitrary 3D bulk orientations using an optimized multi-start
 # antsAI search on matched-resolution, intensity-normalized, zero-padded coarse volumes.
 #
@@ -2057,10 +2122,6 @@ run_antsai_bootstrap() {
   local out_xfm="$1"
   local arc_frac="${2:-1}"
   local step_deg="${3:-45}"
-
-  if ! command -v ResampleImageBySpacing &>/dev/null; then
-    failure "Required program ResampleImageBySpacing not found (needed for antsAI initialization)!"
-  fi
 
   local img_ext=".nii.gz"
   [[ -n "${minc_mode}" ]] && img_ext=".mnc"
@@ -2084,8 +2145,8 @@ run_antsai_bootstrap() {
 
   local f_coarse="${tmpdir}/ai_fixed_coarse${img_ext}"
   local m_coarse="${tmpdir}/ai_moving_coarse${img_ext}"
-  ResampleImageBySpacing 3 "${fixedfile1}" "${f_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" 1 >/dev/null
-  ResampleImageBySpacing 3 "${movingfile1}" "${m_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" "${f_sp_coarse}" 1 >/dev/null
+  resample_coarse_antialias "${fixedfile1}" "${f_coarse}" "${f_sp_coarse}"
+  resample_coarse_antialias "${movingfile1}" "${m_coarse}" "${f_sp_coarse}"
 
   # Map to [0, 1] first (Normalize prevents ANTs C++ TruncateImageIntensity from segfaulting on
   # negative-intensity scans such as [-0.5, +0.5] UNIT1 or CT while leaving quantile clipping
@@ -2156,13 +2217,11 @@ make_safe_com_init() {
   local ref_f="$1"
   local ref_m="$2"
   local out_xfm="$3"
-  local f_min m_min
-  f_min=$(MeasureMinMaxMean 3 "${ref_f}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
-  m_min=$(MeasureMinMaxMean 3 "${ref_m}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
+  local f_min f_max m_min m_max
+  read -r f_min f_max < <(image_min_max "${ref_f}") || true
+  read -r m_min m_max < <(image_min_max "${ref_m}") || true
+  : "${f_max:=0}" "${m_max:=0}"
   if awk -v fm="${f_min:-0}" -v mm="${m_min:-0}" 'BEGIN{exit !(fm < -1e-5 || mm < -1e-5)}'; then
-    if ! command -v ResampleImageBySpacing &>/dev/null; then
-      failure "Required program ResampleImageBySpacing not found!"
-    fi
     local img_ext=".nii.gz"
     [[ -n "${minc_mode}" ]] && img_ext=".mnc"
     local f_c="${tmpdir}/com_pos_f_${RANDOM}${img_ext}"
@@ -2182,8 +2241,8 @@ make_safe_com_init() {
         printf "%.8g %.8g\n", tf, tm
       }'
     )
-    ResampleImageBySpacing 3 "${ref_f}" "${f_c}" "${f_sp_c}" "${f_sp_c}" "${f_sp_c}" 1 >/dev/null
-    ResampleImageBySpacing 3 "${ref_m}" "${m_c}" "${m_sp_c}" "${m_sp_c}" "${m_sp_c}" 1 >/dev/null
+    resample_coarse_antialias "${ref_f}" "${f_c}" "${f_sp_c}"
+    resample_coarse_antialias "${ref_m}" "${m_c}" "${m_sp_c}"
     ImageMath 3 "${f_c}" Normalize "${f_c}" >/dev/null
     ImageMath 3 "${f_c}" TruncateImageIntensity "${f_c}" 0.005 0.995 256 >/dev/null
     ImageMath 3 "${f_c}" Normalize "${f_c}" >/dev/null
@@ -2199,6 +2258,9 @@ make_safe_com_init() {
 
 # Resample a moving volume with BSpline[5] while clamping negative spline ringing ONLY when the
 # source image itself is non-negative (preventing data loss on [-0.5, +0.5] Z-scored MRI or CT).
+# For signed images, estimate the 1st-percentile floor on a 32^3 nearest-neighbor subsample so
+# out-of-FOV padding matches genuine negative air (e.g. -0.5 for MP2RAGE UNIT1, -1000 for CT)
+# without propagating isolated negative ringing outliers (e.g. -189786 on positive MRI) into air.
 resample_bspline_safe() {
   local mov_img="$1"
   local ref_img="$2"
@@ -2206,13 +2268,38 @@ resample_bspline_safe() {
   local out_img="$4"
   shift 4
   local xfm_args=("$@")
-  local mov_min
-  mov_min=$(MeasureMinMaxMean 3 "${mov_img}" | sed -n 's/.*Min : \[\([^]]*\)\].*/\1/p')
+  local mov_min mov_max
+  read -r mov_min mov_max < <(image_min_max "${mov_img}") || true
+  : "${mov_max:=0}"
   if awk -v mm="${mov_min:-0}" 'BEGIN{exit !(mm < -1e-5)}'; then
+    local sub_tmp="${tmpdir}/bspline_sub_${RANDOM}.nii"
+    local s_min s_max t_min="0" t_max="1" default_val="0"
+    ResampleImage 3 "${mov_img}" "${sub_tmp}" 32x32x32 1 1 >/dev/null
+    read -r s_min s_max < <(image_min_max "${sub_tmp}") || true
+    if awk -v a="${s_min:-0}" -v b="${s_max:-0}" 'BEGIN{exit !(b > a)}'; then
+      ImageMath 3 "${sub_tmp}" Normalize "${sub_tmp}" >/dev/null
+      ImageMath 3 "${sub_tmp}" TruncateImageIntensity "${sub_tmp}" 0.01 0.99 256 >/dev/null
+      read -r t_min t_max < <(image_min_max "${sub_tmp}") || true
+    fi
+    rm -f "${sub_tmp}"
+    : "${t_max:=1}"
+    default_val=$(
+      awk -v mm="${mov_min:-0}" -v mx="${mov_max:-0}" \
+        -v smin="${s_min:-0}" -v smax="${s_max:-0}" -v tmin="${t_min:-0}" 'BEGIN {
+          range = mx - mm
+          p01 = (smax > smin) ? (smin + tmin * (smax - smin)) : mm
+          if (range > 0 && p01 < -1e-3 * range) {
+            val = (p01 - mm <= 0.01 * range) ? mm : p01
+            printf "%.6g", val
+          } else {
+            print "0"
+          }
+        }'
+    )
     # Keep --default-value before -i/-r/-o: antsCommandLineParser.cxx (L170-187) omits 'n = m' at
     # end-of-argv, causing a trailing negative float in (-1, 0) to fail with 'Invalid flag 0.'.
     antsApplyTransforms -d 3 ${float_arg} ${_arg_verbose} --interpolation BSpline[5] \
-      --default-value "${mov_min}" \
+      --default-value "${default_val}" \
       -i "${mov_img}" -r "${ref_img}" "${xfm_args[@]}" -o "${out_img}"
   else
     antsApplyTransforms -d 3 ${float_arg} ${_arg_verbose} --interpolation BSpline[5] \
@@ -2317,7 +2404,7 @@ else
       tf = gf / 48.0; if (tf < fmin) tf = fmin
       printf "%.8g", tf
     }')
-    ResampleImageBySpacing 3 "${fixedfile1}" "${f_col_c}" "${col_sp}" "${col_sp}" "${col_sp}" 1 >/dev/null
+    resample_coarse_antialias "${fixedfile1}" "${f_col_c}" "${col_sp}"
     ImageMath 3 "${f_col_c}" Normalize "${f_col_c}" >/dev/null
     ImageMath 3 "${f_col_c}" TruncateImageIntensity "${f_col_c}" 0.005 0.995 256 >/dev/null
     ImageMath 3 "${f_col_c}" Normalize "${f_col_c}" >/dev/null
