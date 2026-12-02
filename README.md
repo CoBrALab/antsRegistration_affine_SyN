@@ -29,6 +29,7 @@ The following ANTs tools must be available in your PATH:
 - `PrintHeader`
 - `ResampleImage`
 - `SmoothImage`
+- `ExtractSliceFromImage` *(only needed for 4D inputs)*
 - `ThresholdImage`
 - `antsAI`
 - `antsApplyTransforms`

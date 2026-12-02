@@ -640,7 +640,7 @@ def run_pair(p, data, out, a):
     if need_run:
         for f in list(d.glob("reg_*")) + [done, row_cache]:
             f.unlink(missing_ok=True)
-        for td_old in list(d.glob(".antsRegistration_affine_SyN.*")) + [d / "_tmp"]:
+        for td_old in list(d.glob(".antsRegistration_affine_SyN*")) + [d / "_tmp"]:
             if td_old.is_dir():
                 shutil.rmtree(td_old, ignore_errors=True)
         pair_tmp = d / "_tmp"

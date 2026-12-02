@@ -1663,7 +1663,10 @@ if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && "${TMPDIR}" != /tmp && "${TMPDIR}" !
     tmp_base_dir="${TMPDIR}"
   fi
 fi
-tmpdir=$(mktemp -d -p "${tmp_base_dir}" ".antsRegistration_affine_SyN.XXXXXX")
+# Use '_' (not '.') before XXXXXX: ANTs' itkantsRegistrationHelper checks filename.find(".h5") on
+# the full output path, so a 1-in-3844 random '.h5....' suffix from mktemp tricks antsRegistration
+# into invoking TransformFileWriter on reg_1Warp.nii.gz and silently dropping the warp field.
+tmpdir=$(mktemp -d -p "${tmp_base_dir}" ".antsRegistration_affine_SyN_XXXXXX")
 
 ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=${ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS:-${THREADS_PER_COMMAND:-${QBATCH_THREADS_PER_COMMAND:=$(nproc)}}}
 
@@ -1846,6 +1849,57 @@ resample_binary_mask() {
   ThresholdImage 3 "${tmp_lin}" "${out_mask}" 0.5 Inf 1 0 >/dev/null
   rm -f "${tmp_bin}" "${tmp_lin}"
 }
+
+# Guard against 4D+ inputs (e.g. multi-echo T2w NIfTIs with dim[0]=4):
+# ITK's 3D ImageFileReader silently resets a 4D NIfTI's direction cosine matrix to +I when reading
+# it as 3D (shifting physical coordinates by tens of mm), and antsApplyTransforms -d 3 exits 1.
+# When PrintHeader reports 4 dimensions, extract 3D volume 0 via ExtractSliceFromImage (preserving
+# exact 3D direction cosines, origin, and spacing) into tmpdir.
+_ensure_3d_out=""
+ensure_3d_image() {
+  local src="$1"
+  local tag="$2"
+  local dims ndim
+  dims=$(PrintHeader "${src}" 2 | tr -d '[:space:]')
+  ndim=$(awk -v d="${dims}" 'BEGIN { print split(d, _, "x") }')
+  if ((ndim > 3)); then
+    if ((ndim != 4)); then
+      failure "Input $(basename "${src}") has ${ndim} dimensions (${dims}); only 3D (or 4D volume-0 extraction) is supported!"
+    fi
+    if ! command -v ExtractSliceFromImage &>/dev/null; then
+      failure "Input $(basename "${src}") is 4D (${dims}), and ExtractSliceFromImage is not on PATH!"
+    fi
+    local ext=".nii"
+    [[ -n "${minc_mode}" ]] && ext=".mnc"
+    local out_3d="${tmpdir}/vol0_${tag}_${RANDOM}${ext}"
+    warning "Input $(basename "${src}") is 4D (${dims}); extracting 3D volume 0 to preserve true 3D direction cosines"
+    ExtractSliceFromImage 4 "${src}" "${out_3d}" 3 0 >/dev/null
+    _ensure_3d_out="${out_3d}"
+  else
+    _ensure_3d_out="${src}"
+  fi
+}
+
+ensure_3d_image "${_arg_movingfile}" "moving1"
+_arg_movingfile="${_ensure_3d_out}"
+ensure_3d_image "${_arg_fixedfile}" "fixed1"
+_arg_fixedfile="${_ensure_3d_out}"
+i=0
+while ((i < ${#_arg_fixed[@]})); do
+  ensure_3d_image "${_arg_moving[i]}" "moving$((i + 2))"
+  _arg_moving[i]="${_ensure_3d_out}"
+  ensure_3d_image "${_arg_fixed[i]}" "fixed$((i + 2))"
+  _arg_fixed[i]="${_ensure_3d_out}"
+  ((++i))
+done
+if [[ ${_arg_fixed_mask} != "NOMASK" && ${_arg_fixed_mask} != "NULL" ]]; then
+  ensure_3d_image "${_arg_fixed_mask}" "fmask"
+  _arg_fixed_mask="${_ensure_3d_out}"
+fi
+if [[ ${_arg_moving_mask} != "NOMASK" && ${_arg_moving_mask} != "NULL" ]]; then
+  ensure_3d_image "${_arg_moving_mask}" "mmask"
+  _arg_moving_mask="${_ensure_3d_out}"
+fi
 
 if [[ ${_arg_mask_extract} == "on" && ${_arg_fixed_mask} != "NOMASK" && ${_arg_moving_mask} != "NOMASK" ]]; then
   info "Creating extracted versions of input files using masks"
