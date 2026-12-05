@@ -35,6 +35,7 @@ The following ANTs tools must be available in your PATH:
 - `antsApplyTransforms`
 - `antsRegistration`
 - `SetSpacing` and `SetOrigin` (used automatically when normalizing mismatched header coordinate units, e.g. `µm` vs `mm`)
+- `LabelGeometryMeasures` and `MeasureImageSimilarity` (used under `--far` for post-linear 180° symmetry verification)
 
 ## Usage
 

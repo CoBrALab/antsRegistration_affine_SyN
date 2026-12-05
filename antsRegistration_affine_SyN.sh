@@ -2247,6 +2247,242 @@ run_antsai_bootstrap() {
     "${antsai_masks_args[@]}" ${_random_seed_arg} --output "${out_xfm}"
 }
 
+# Verify that --far linear registration did not settle in a 180-deg principal-axis symmetry local
+# minimum (e.g., anterior-posterior olfactory-bulb <-> cerebellum flips on ellipsoidal brains with
+# large scale mismatches or extensive neck/torso tissue where global Mattes MI prefers 180 deg).
+#
+# Strategy (~1 s overhead, pure ANTs, unit-homogeneous, negative-intensity and cross-modal safe):
+#   1. Downsample fixed and moving primary images via resample_coarse_antialias to ~48 voxels across
+#      fixed FOV (eval_sp = max(d_f_min, gm_fixed_fov / 48)), isolate fixed foreground via Otsu(4) >= 1
+#      (intersected with linear_fixedmask if active), and read its ITK LPS centroid via
+#      LabelGeometryMeasures.
+#   2. Compose five fixed-space symmetry candidates around that centroid ({yaw180, yaw150, yaw210,
+#      pitch180, roll180} — including +-30 deg yaw brackets to escape oblique 150-210 deg traps)
+#      with the primary linear transform T0, and refine each twin on the coarse ~48-voxel grid with
+#      6-DOF Rigid only (preserving T0's solved scale so upside-down twins cannot cheat by shrinking
+#      whole-head envelopes on low-contrast scans).
+#   3. Score {orig, yaw180, yaw150, yaw210, pitch180, roll180} with squared, sign-invariant local
+#      cross-correlation (MeasureImageSimilarity -m CC[...,1,4]) strictly inside fixed foreground.
+#   4. Only if a flipped twin strictly improves CC, polish it to full resolution (--close) using the
+#      caller's --linear-type and replace T0 in place.
+verify_far_180_symmetry() {
+  local target_xfm="$1"
+
+  if ! command -v MeasureImageSimilarity &>/dev/null || ! command -v LabelGeometryMeasures &>/dev/null; then
+    warning "Skipping --far 180-deg symmetry verification (MeasureImageSimilarity or LabelGeometryMeasures not found)"
+    return 0
+  fi
+
+  local img_ext=".nii.gz"
+  local xfm_suffix="0GenericAffine.mat"
+  if [[ -n "${minc_mode}" ]]; then
+    img_ext=".mnc"
+    xfm_suffix="0_GenericAffine.xfm"
+  fi
+
+  local eval_sp rigid_step sig_hi
+  read -r eval_sp rigid_step sig_hi < <(
+    awk -v gf="$gm_fixed_fov" -v f_sp="$fixed_spacing" '
+    BEGIN {
+      split(f_sp, fsp, "x")
+      fmin = fsp[1]
+      for (i = 2; i <= 3; i++) if (fsp[i] < fmin) fmin = fsp[i]
+      ev = gf / 48.0
+      if (ev < fmin) ev = fmin
+      printf "%.8g %.6g %.6g\n", ev, 0.35 * ev, 0.75 * ev
+    }'
+  )
+
+  local chk_dir="${tmpdir}/far180_chk"
+  mkdir -p "${chk_dir}"
+
+  local f_ev="${chk_dir}/f_ev${img_ext}"
+  local m_ev="${chk_dir}/m_ev${img_ext}"
+  resample_coarse_antialias "${fixedfile1}" "${f_ev}" "${eval_sp}"
+  resample_coarse_antialias "${movingfile1}" "${m_ev}" "${eval_sp}"
+
+  # Build non-background fixed foreground mask (normalize first so negative-intensity scans are safe)
+  local f_ev_n="${chk_dir}/f_ev_norm${img_ext}"
+  local f_otsu="${chk_dir}/f_otsu${img_ext}"
+  local f_fg_raw="${chk_dir}/f_fg_raw${img_ext}"
+  local f_fg="${chk_dir}/f_fg${img_ext}"
+  cp -f "${f_ev}" "${f_ev_n}"
+  ImageMath 3 "${f_ev_n}" Normalize "${f_ev_n}" >/dev/null
+  ImageMath 3 "${f_ev_n}" TruncateImageIntensity "${f_ev_n}" 0.005 0.995 256 >/dev/null
+  ImageMath 3 "${f_ev_n}" Normalize "${f_ev_n}" >/dev/null
+  ThresholdImage 3 "${f_ev_n}" "${f_otsu}" Otsu 4 >/dev/null
+  ThresholdImage 3 "${f_otsu}" "${f_fg_raw}" 0.5 Inf 1 0 >/dev/null
+
+  local f_reg_mask="NA"
+  local m_reg_mask="NA"
+  local f_ev_mask="${chk_dir}/f_ev_mask${img_ext}"
+  local m_ev_mask="${chk_dir}/m_ev_mask${img_ext}"
+  if [[ "${linear_fixedmask}" != "NOMASK" && "${linear_fixedmask}" != "NULL" && -s "${linear_fixedmask}" ]]; then
+    resample_binary_mask "${linear_fixedmask}" "${f_ev}" "${f_ev_mask}"
+    f_reg_mask="${f_ev_mask}"
+    local f_fg_inter="${chk_dir}/f_fg_inter${img_ext}"
+    ImageMath 3 "${f_fg_inter}" m "${f_fg_raw}" "${f_ev_mask}" >/dev/null
+    local inter_mean
+    inter_mean=$(MeasureMinMaxMean 3 "${f_fg_inter}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+    if awk -v m="${inter_mean:-0}" 'BEGIN{exit !(m > 0.005)}'; then
+      mv -f "${f_fg_inter}" "${f_fg_raw}"
+    fi
+  fi
+  if [[ "${movingmask}" != "NOMASK" && "${movingmask}" != "NULL" && -s "${movingmask}" ]]; then
+    resample_binary_mask "${movingmask}" "${m_ev}" "${m_ev_mask}"
+    m_reg_mask="${m_ev_mask}"
+  fi
+
+  local fg_mean
+  fg_mean=$(MeasureMinMaxMean 3 "${f_fg_raw}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+  if awk -v m="${fg_mean:-0}" 'BEGIN{exit !(m > 0.005)}'; then
+    ThresholdImage 3 "${f_fg_raw}" "${f_fg}" 0.5 Inf 1 0 >/dev/null
+  elif [[ -s "${f_ev_mask}" ]]; then
+    ThresholdImage 3 "${f_ev_mask}" "${f_fg}" 0.5 Inf 1 0 >/dev/null
+  else
+    ThresholdImage 3 "${f_ev}" "${f_fg}" -Inf Inf 1 1 >/dev/null
+  fi
+
+  local cx="" cy="" cz=""
+  read -r cx cy cz < <(
+    LabelGeometryMeasures 3 "${f_fg}" | awk '$1 == 1 {
+      if (match($0, /\[[^]]+\]/)) {
+        s = substr($0, RSTART + 1, RLENGTH - 2)
+        gsub(/,/, " ", s)
+        print s
+        exit
+      }
+    }'
+  ) || true
+  if [[ -z "${cx}" || -z "${cy}" || -z "${cz}" ]]; then
+    warning "Skipping --far 180-deg symmetry verification (could not determine fixed foreground centroid)"
+    return 0
+  fi
+
+  cat > "${chk_dir}/yaw180.txt" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: -1 0 0 0 -1 0 0 0 1 0 0 0
+FixedParameters: ${cx} ${cy} ${cz}
+EOF
+  cat > "${chk_dir}/yaw150.txt" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: -0.8660254 -0.5 0 0.5 -0.8660254 0 0 0 1 0 0 0
+FixedParameters: ${cx} ${cy} ${cz}
+EOF
+  cat > "${chk_dir}/yaw210.txt" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: -0.8660254 0.5 0 -0.5 -0.8660254 0 0 0 1 0 0 0
+FixedParameters: ${cx} ${cy} ${cz}
+EOF
+  cat > "${chk_dir}/pitch180.txt" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: 1 0 0 0 -1 0 0 0 -1 0 0 0
+FixedParameters: ${cx} ${cy} ${cz}
+EOF
+  cat > "${chk_dir}/roll180.txt" <<EOF
+#Insight Transform File V1.0
+#Transform 0
+Transform: AffineTransform_double_3_3
+Parameters: -1 0 0 0 1 0 0 0 -1 0 0 0
+FixedParameters: ${cx} ${cy} ${cz}
+EOF
+
+  local -a twin_mask_args=()
+  if [[ "${f_reg_mask}" != "NA" || "${m_reg_mask}" != "NA" ]]; then
+    twin_mask_args=(--masks "[${f_reg_mask},${m_reg_mask}]")
+  fi
+
+  cp -f "${target_xfm}" "${chk_dir}/cand_orig${init_xfm_ext}"
+  local flip
+  for flip in yaw180 yaw150 yaw210 pitch180 roll180; do
+    local init_flip="${chk_dir}/init_${flip}${init_xfm_ext}"
+    local ref_prefix="${chk_dir}/ref_${flip}_"
+    local ref_xfm="${ref_prefix}${xfm_suffix}"
+    local cand_xfm="${chk_dir}/cand_${flip}${init_xfm_ext}"
+    antsApplyTransforms -d 3 -o "Linear[${init_flip},0]" -t "${chk_dir}/${flip}.txt" -t "${target_xfm}" >/dev/null
+    if antsRegistration --dimensionality 3 --verbose 0 ${minc_mode} ${float_linear} \
+      --output "[${ref_prefix}]" \
+      --use-histogram-matching "${_arg_histogram_matching}" \
+      ${_arg_winsorize_image_intensities} \
+      --initial-moving-transform "${init_flip}" \
+      ${_random_seed_arg} \
+      --transform "Rigid[${rigid_step}]" \
+      --metric "${_arg_linear_metric}[${f_ev},${m_ev},1,32,Regular,1.0,0]" \
+      --shrink-factors 2x1 \
+      --smoothing-sigmas "${sig_hi}x0mm" \
+      --convergence "[200x100,1e-5,10]" \
+      "${twin_mask_args[@]}" >/dev/null 2>&1 && [[ -s "${ref_xfm}" ]]; then
+      cp -f "${ref_xfm}" "${cand_xfm}"
+    else
+      cp -f "${init_flip}" "${cand_xfm}"
+    fi
+  done
+
+  local best_cc="999" best_cand="orig" scores="" cand cc
+  for cand in orig yaw180 yaw150 yaw210 pitch180 roll180; do
+    local cand_xfm="${chk_dir}/cand_${cand}${init_xfm_ext}"
+    local w_cand="${chk_dir}/w_${cand}${img_ext}"
+    antsApplyTransforms -d 3 -i "${m_ev}" -r "${f_ev}" -t "${cand_xfm}" -o "${w_cand}" -n Linear >/dev/null
+    cc=$(MeasureImageSimilarity -d 3 -m "CC[${f_ev},${w_cand},1,4]" -x "${f_fg}" 2>/dev/null | tail -n 1 || echo "")
+    scores+="${cand}=${cc:-err} "
+    if awk -v a="${cc}" -v b="${best_cc}" 'BEGIN{exit !(a ~ /^[-+]?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/ && (a+0) < (b+0))}'; then
+      best_cc="${cc}"
+      best_cand="${cand}"
+    fi
+  done
+
+  info "--far 180-deg symmetry check (local CC): ${scores}(selected: ${best_cand})"
+
+  if [[ "${best_cand}" != "orig" ]]; then
+    local win_init="${chk_dir}/cand_${best_cand}${init_xfm_ext}"
+    local polish_prefix="${chk_dir}/polish_"
+    local polish_xfm="${polish_prefix}${xfm_suffix}"
+    local steps_polish
+    if [[ -n ${_arg_linear_convergence} && -n ${_arg_linear_shrink_factors} && -n ${_arg_linear_smoothing_sigmas} ]]; then
+      steps_polish="${steps_linear}"
+    else
+      local polish_mask_all="${_arg_mask_all}"
+      [[ -n "${_arg_masked}" ]] && polish_mask_all="--mask-all"
+      steps_polish=$(make_affine_pyramid \
+        --fixed-size "${fixed_size}" \
+        --fixed-spacing "${fixed_spacing}" \
+        --moving-size "${moving_size}" \
+        --moving-spacing "${moving_spacing}" \
+        --number-of-image-pairs "$((${#_arg_fixed[@]} + 1))" \
+        --convergence "${_arg_convergence}" \
+        --final-iterations "${_arg_final_iterations_linear}" \
+        --reg-type "${_arg_linear_type}" \
+        --linear-metric "${_arg_linear_metric}" \
+        --weights "$(printf '%s,' "${_arg_weights[@]}" | sed 's/,$//')" \
+        --fixed-image "${fixedfile1}" \
+        ${_arg_rough:+--rough} --close ${_arg_masked} ${polish_mask_all})
+    fi
+    info "Detected 180-deg ${best_cand} orientation improvement; polishing ${best_cand} linear transform"
+    local polish_cmd
+    polish_cmd="antsRegistration --dimensionality 3 ${_arg_verbose} ${minc_mode} ${float_linear} \
+      --output [ ${polish_prefix} ] \
+      --use-histogram-matching ${_arg_histogram_matching} \
+      ${_arg_winsorize_image_intensities} \
+      --initial-moving-transform ${win_init} \
+      ${_random_seed_arg} \
+      $(eval echo ${steps_polish})"
+    debug "Linear 180-deg polish command"
+    debug "$(tr -s "[:blank:]" <<<${polish_cmd})"
+    ${polish_cmd}
+    if [[ -s "${polish_xfm}" ]]; then
+      cp -f "${polish_xfm}" "${target_xfm}"
+    fi
+  fi
+}
+
 # When --far is enabled, override standard translation-only center initializers with full-sphere
 # antsAI multi-start orientation + scale search while preserving any explicit user transform files.
 if [[ ${_arg_far} == "on" ]]; then
@@ -2600,6 +2836,9 @@ if [[ ${_arg_skip_linear} == "off" ]]; then
   # unit-normalized movingfile1) while composing saved_unit_scale into the exported 0GenericAffine
   # file so external callers and --resampled-linear-output map into native moving coordinates.
   tmp_linear_xfm="${tmpdir}/$(basename ${output_linear_xfm})"
+  if [[ "${_arg_far}" == "on" && -s "${tmp_linear_xfm}" ]]; then
+    verify_far_180_symmetry "${tmp_linear_xfm}"
+  fi
   syn_linear_xfm="${tmpdir}/unitnorm_linear_for_syn${init_xfm_ext}"
   if ((need_unit_norm == 1)) && [[ -s "${tmp_linear_xfm}" ]]; then
     cp -f "${tmp_linear_xfm}" "${syn_linear_xfm}"
