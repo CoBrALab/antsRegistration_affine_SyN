@@ -2251,20 +2251,23 @@ run_antsai_bootstrap() {
 # minimum (e.g., anterior-posterior olfactory-bulb <-> cerebellum flips on ellipsoidal brains with
 # large scale mismatches or extensive neck/torso tissue where global Mattes MI prefers 180 deg).
 #
-# Strategy (~1 s overhead, pure ANTs, unit-homogeneous, negative-intensity and cross-modal safe):
+# Strategy (~2 s overhead, pure ANTs, unit-homogeneous, negative-intensity and cross-modal safe):
 #   1. Downsample fixed and moving primary images via resample_coarse_antialias to ~48 voxels across
-#      fixed FOV (eval_sp = max(d_f_min, gm_fixed_fov / 48)), isolate fixed foreground via Otsu(4) >= 1
-#      (intersected with linear_fixedmask if active), and read its ITK LPS centroid via
-#      LabelGeometryMeasures.
-#   2. Compose five fixed-space symmetry candidates around that centroid ({yaw180, yaw150, yaw210,
-#      pitch180, roll180} — including +-30 deg yaw brackets to escape oblique 150-210 deg traps)
-#      with the primary linear transform T0, and refine each twin on the coarse ~48-voxel grid with
-#      6-DOF Rigid only (preserving T0's solved scale so upside-down twins cannot cheat by shrinking
-#      whole-head envelopes on low-contrast scans).
-#   3. Score {orig, yaw180, yaw150, yaw210, pitch180, roll180} with squared, sign-invariant local
-#      cross-correlation (MeasureImageSimilarity -m CC[...,1,4]) strictly inside fixed foreground.
-#   4. Only if a flipped twin strictly improves CC, polish it to full resolution (--close) using the
-#      caller's --linear-type and replace T0 in place.
+#      fixed FOV (eval_sp = max(d_f_min, gm_fixed_fov / 48)), normalize both to [0, 1], and isolate
+#      fixed foreground f_fg via winsorized Otsu(4) >= 1 (intersected with linear_fixedmask if active).
+#   2. Pivot rotations around the ITK LPS centroid of (f_fg ∩ warped moving FOV under T0) so small-FOV
+#      moving scans inside full-head+neck fixed scans rotate in place on the brain instead of being
+#      flung into empty space. Strip any bogus 12-DOF affine shear from T0 via 3x3 polar decomposition
+#      (M -> s*R, preserving volume scale s = |det M|^(1/3) and pivot mapping) so all 6 orientations
+#      ({orig, yaw180, yaw150, yaw210, pitch180, roll180}) compete apples-to-apples with 6-DOF Rigid
+#      refinement optimizing CC[1,2] strictly inside f_fg (immune to salt-and-pepper background noise
+#      and sign-invariant across inverted contrasts).
+#   3. Score each 6-DOF candidate by the joint product S = (-CC2_int) * (-MI_all), combining interior
+#      local CC (radius=2 inside eroded ME(f_fg ∩ w_fov, 2), invariant to out-of-FOV padding and outer
+#      silhouette cheating) with dense whole-FOV Mattes MI (rejecting tilted/misaligned outer shapes),
+#      while requiring foreground overlap preservation (ovl >= 0.80 * ovl_orig).
+#   4. Only if a flipped twin beats the 6-DOF orig baseline by S >= 1.15 * orig_S and CC2_int by at
+#      least 0.015, polish it to full resolution (--close) using the caller's --linear-type.
 verify_far_180_symmetry() {
   local target_xfm="$1"
 
@@ -2301,25 +2304,32 @@ verify_far_180_symmetry() {
   resample_coarse_antialias "${fixedfile1}" "${f_ev}" "${eval_sp}"
   resample_coarse_antialias "${movingfile1}" "${m_ev}" "${eval_sp}"
 
-  # Build non-background fixed foreground mask (normalize first so negative-intensity scans are safe)
+  # Linearly normalize coarse fixed and moving images to [0, 1] so negative-intensity scans
+  # (e.g. MP2RAGE UNIT1 in [-0.5, 0.5]) have non-negative background values and never trigger
+  # artificial bounding-box step edges or negative-flag parsing failures in antsApplyTransforms.
   local f_ev_n="${chk_dir}/f_ev_norm${img_ext}"
+  local m_ev_n="${chk_dir}/m_ev_norm${img_ext}"
+  cp -f "${f_ev}" "${f_ev_n}"
+  cp -f "${m_ev}" "${m_ev_n}"
+  ImageMath 3 "${f_ev_n}" Normalize "${f_ev_n}" >/dev/null
+  ImageMath 3 "${m_ev_n}" Normalize "${m_ev_n}" >/dev/null
+
+  # Build non-background fixed foreground mask (winsorized Otsu4 >= 1)
+  local f_ev_w="${chk_dir}/f_ev_win${img_ext}"
   local f_otsu="${chk_dir}/f_otsu${img_ext}"
   local f_fg_raw="${chk_dir}/f_fg_raw${img_ext}"
   local f_fg="${chk_dir}/f_fg${img_ext}"
-  cp -f "${f_ev}" "${f_ev_n}"
-  ImageMath 3 "${f_ev_n}" Normalize "${f_ev_n}" >/dev/null
-  ImageMath 3 "${f_ev_n}" TruncateImageIntensity "${f_ev_n}" 0.005 0.995 256 >/dev/null
-  ImageMath 3 "${f_ev_n}" Normalize "${f_ev_n}" >/dev/null
-  ThresholdImage 3 "${f_ev_n}" "${f_otsu}" Otsu 4 >/dev/null
+  cp -f "${f_ev_n}" "${f_ev_w}"
+  ImageMath 3 "${f_ev_w}" TruncateImageIntensity "${f_ev_w}" 0.005 0.995 256 >/dev/null
+  ImageMath 3 "${f_ev_w}" Normalize "${f_ev_w}" >/dev/null
+  ThresholdImage 3 "${f_ev_w}" "${f_otsu}" Otsu 4 >/dev/null
   ThresholdImage 3 "${f_otsu}" "${f_fg_raw}" 0.5 Inf 1 0 >/dev/null
 
-  local f_reg_mask="NA"
   local m_reg_mask="NA"
   local f_ev_mask="${chk_dir}/f_ev_mask${img_ext}"
   local m_ev_mask="${chk_dir}/m_ev_mask${img_ext}"
   if [[ "${linear_fixedmask}" != "NOMASK" && "${linear_fixedmask}" != "NULL" && -s "${linear_fixedmask}" ]]; then
     resample_binary_mask "${linear_fixedmask}" "${f_ev}" "${f_ev_mask}"
-    f_reg_mask="${f_ev_mask}"
     local f_fg_inter="${chk_dir}/f_fg_inter${img_ext}"
     ImageMath 3 "${f_fg_inter}" m "${f_fg_raw}" "${f_ev_mask}" >/dev/null
     local inter_mean
@@ -2343,9 +2353,26 @@ verify_far_180_symmetry() {
     ThresholdImage 3 "${f_ev}" "${f_fg}" -Inf Inf 1 1 >/dev/null
   fi
 
+  # Build moving FOV indicator (m_ones) and pivot 180-deg rotations around the centroid of
+  # (f_fg ∩ warped moving FOV under orig) rather than all of f_fg, so small-FOV moving scans
+  # (e.g. BOLD slab or skull-stripped brain inside a full-head+neck fixed scan) rotate in place
+  # on the brain instead of being flung out of FOV.
+  local m_ones="${chk_dir}/m_ones${img_ext}"
+  local w_orig_fov="${chk_dir}/w_orig_fov${img_ext}"
+  local ovl_orig="${chk_dir}/ovl_orig${img_ext}"
+  local pivot_mask="${f_fg}"
+  ThresholdImage 3 "${m_ev_n}" "${m_ones}" -Inf Inf 1 1 >/dev/null
+  antsApplyTransforms -d 3 --default-value 0 -i "${m_ones}" -r "${f_ev_n}" -t "${target_xfm}" -o "${w_orig_fov}" -n NearestNeighbor >/dev/null
+  ImageMath 3 "${ovl_orig}" m "${f_fg}" "${w_orig_fov}" >/dev/null
+  local ovl_orig_mean
+  ovl_orig_mean=$(MeasureMinMaxMean 3 "${ovl_orig}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+  if awk -v m="${ovl_orig_mean:-0}" 'BEGIN{exit !(m > 0.005)}'; then
+    pivot_mask="${ovl_orig}"
+  fi
+
   local cx="" cy="" cz=""
   read -r cx cy cz < <(
-    LabelGeometryMeasures 3 "${f_fg}" | awk '$1 == 1 {
+    LabelGeometryMeasures 3 "${pivot_mask}" | awk '$1 == 1 {
       if (match($0, /\[[^]]+\]/)) {
         s = substr($0, RSTART + 1, RLENGTH - 2)
         gsub(/,/, " ", s)
@@ -2355,8 +2382,70 @@ verify_far_180_symmetry() {
     }'
   ) || true
   if [[ -z "${cx}" || -z "${cy}" || -z "${cz}" ]]; then
-    warning "Skipping --far 180-deg symmetry verification (could not determine fixed foreground centroid)"
+    warning "Skipping --far 180-deg symmetry verification (could not determine foreground pivot centroid)"
     return 0
+  fi
+
+  # Strip bogus 12-DOF affine shear from target_xfm via 3x3 Newton-Schulz polar decomposition
+  # (M -> s*R with s = |det M|^(1/3), R orthonormal, preserving exact point mapping at the pivot).
+  # When a primary Affine stage gets trapped at ~150 deg, it often introduces large shear to fit the
+  # wrong orientation into the fixed aspect ratio; rotating that sheared matrix without deshearing
+  # prevents 6-DOF Rigid twin refinement from recovering an un-sheared upright anatomy.
+  local flip_base="${target_xfm}"
+  if command -v ConvertTransformFile &>/dev/null; then
+    local orig_dump="${chk_dir}/orig_dump.txt"
+    local orig_deshear="${chk_dir}/orig_deshear.txt"
+    if ConvertTransformFile 3 "${target_xfm}" "${orig_dump}" >/dev/null 2>&1 &&
+      awk -v px="${cx}" -v py="${cy}" -v pz="${cz}" '
+        /^Transform:/ { is_aff = ($0 ~ /AffineTransform|MatrixOffsetTransformBase/) }
+        /^Parameters:/ { for (i = 2; i <= NF; i++) p[i-1] = $i + 0 }
+        /^FixedParameters:/ { fx = $2 + 0; fy = $3 + 0; fz = $4 + 0 }
+        END {
+          if (!is_aff || !(12 in p)) exit 1
+          M[1,1]=p[1]; M[1,2]=p[2]; M[1,3]=p[3]
+          M[2,1]=p[4]; M[2,2]=p[5]; M[2,3]=p[6]
+          M[3,1]=p[7]; M[3,2]=p[8]; M[3,3]=p[9]
+          tx=p[10]; ty=p[11]; tz=p[12]
+          det = M[1,1]*(M[2,2]*M[3,3]-M[2,3]*M[3,2]) \
+              - M[1,2]*(M[2,1]*M[3,3]-M[2,3]*M[3,1]) \
+              + M[1,3]*(M[2,1]*M[3,2]-M[2,2]*M[3,1])
+          adet = (det < 0) ? -det : det
+          if (adet < 1e-12) exit 1
+          s = adet ^ (1.0 / 3.0)
+          sgn = (det < 0) ? -1.0 : 1.0
+          for (i=1;i<=3;i++) for (j=1;j<=3;j++) R[i,j] = M[i,j] / (sgn * s)
+          for (it=1; it<=12; it++) {
+            d = R[1,1]*(R[2,2]*R[3,3]-R[2,3]*R[3,2]) \
+              - R[1,2]*(R[2,1]*R[3,3]-R[2,3]*R[3,1]) \
+              + R[1,3]*(R[2,1]*R[3,2]-R[2,2]*R[3,1])
+            if (d > -1e-12 && d < 1e-12) exit 1
+            C[1,1]=(R[2,2]*R[3,3]-R[2,3]*R[3,2])/d
+            C[1,2]=-(R[2,1]*R[3,3]-R[2,3]*R[3,1])/d
+            C[1,3]=(R[2,1]*R[3,2]-R[2,2]*R[3,1])/d
+            C[2,1]=-(R[1,2]*R[3,3]-R[1,3]*R[3,2])/d
+            C[2,2]=(R[1,1]*R[3,3]-R[1,3]*R[3,1])/d
+            C[2,3]=-(R[1,1]*R[3,2]-R[1,2]*R[3,1])/d
+            C[3,1]=(R[1,2]*R[2,3]-R[1,3]*R[2,2])/d
+            C[3,2]=-(R[1,1]*R[2,3]-R[1,3]*R[2,1])/d
+            C[3,3]=(R[1,1]*R[2,2]-R[1,2]*R[2,1])/d
+            for (i=1;i<=3;i++) for (j=1;j<=3;j++) R[i,j] = 0.5 * (R[i,j] + C[i,j])
+          }
+          dx = px - fx; dy = py - fy; dz = pz - fz
+          xm = M[1,1]*dx + M[1,2]*dy + M[1,3]*dz + fx + tx
+          ym = M[2,1]*dx + M[2,2]*dy + M[2,3]*dz + fy + ty
+          zm = M[3,1]*dx + M[3,2]*dy + M[3,3]*dz + fz + tz
+          print "#Insight Transform File V1.0"
+          print "#Transform 0"
+          print "Transform: AffineTransform_double_3_3"
+          printf "Parameters: %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n", \
+            sgn*s*R[1,1], sgn*s*R[1,2], sgn*s*R[1,3], \
+            sgn*s*R[2,1], sgn*s*R[2,2], sgn*s*R[2,3], \
+            sgn*s*R[3,1], sgn*s*R[3,2], sgn*s*R[3,3], \
+            xm - px, ym - py, zm - pz
+          printf "FixedParameters: %.10g %.10g %.10g\n", px, py, pz
+        }' "${orig_dump}" > "${orig_deshear}" && [[ -s "${orig_deshear}" ]]; then
+      flip_base="${orig_deshear}"
+    fi
   fi
 
   cat > "${chk_dir}/yaw180.txt" <<EOF
@@ -2395,19 +2484,22 @@ Parameters: -1 0 0 0 1 0 0 0 -1 0 0 0
 FixedParameters: ${cx} ${cy} ${cz}
 EOF
 
-  local -a twin_mask_args=()
-  if [[ "${f_reg_mask}" != "NA" || "${m_reg_mask}" != "NA" ]]; then
-    twin_mask_args=(--masks "[${f_reg_mask},${m_reg_mask}]")
-  fi
-
-  cp -f "${target_xfm}" "${chk_dir}/cand_orig${init_xfm_ext}"
+  # Refine all 6 orientations (shear-free orig + 5 flips) identically with 6-DOF Rigid optimizing
+  # local CC[1,2] strictly inside f_fg (plus moving mask if active), so noisy backgrounds cannot pull
+  # upright twins off-center and orig cannot hide behind bogus 12-DOF affine shear.
+  local twin_m_mask="${m_reg_mask}"
+  local -a twin_cc_mask_args=(--masks "[${f_fg},${twin_m_mask}]")
   local flip
-  for flip in yaw180 yaw150 yaw210 pitch180 roll180; do
+  for flip in orig yaw180 yaw150 yaw210 pitch180 roll180; do
     local init_flip="${chk_dir}/init_${flip}${init_xfm_ext}"
     local ref_prefix="${chk_dir}/ref_${flip}_"
     local ref_xfm="${ref_prefix}${xfm_suffix}"
     local cand_xfm="${chk_dir}/cand_${flip}${init_xfm_ext}"
-    antsApplyTransforms -d 3 -o "Linear[${init_flip},0]" -t "${chk_dir}/${flip}.txt" -t "${target_xfm}" >/dev/null
+    if [[ "${flip}" == "orig" ]]; then
+      antsApplyTransforms -d 3 -o "Linear[${init_flip},0]" -t "${flip_base}" >/dev/null
+    else
+      antsApplyTransforms -d 3 -o "Linear[${init_flip},0]" -t "${chk_dir}/${flip}.txt" -t "${flip_base}" >/dev/null
+    fi
     if antsRegistration --dimensionality 3 --verbose 0 ${minc_mode} ${float_linear} \
       --output "[${ref_prefix}]" \
       --use-histogram-matching "${_arg_histogram_matching}" \
@@ -2415,31 +2507,113 @@ EOF
       --initial-moving-transform "${init_flip}" \
       ${_random_seed_arg} \
       --transform "Rigid[${rigid_step}]" \
-      --metric "${_arg_linear_metric}[${f_ev},${m_ev},1,32,Regular,1.0,0]" \
+      --metric "CC[${f_ev_n},${m_ev_n},1,2]" \
       --shrink-factors 2x1 \
       --smoothing-sigmas "${sig_hi}x0mm" \
-      --convergence "[200x100,1e-5,10]" \
-      "${twin_mask_args[@]}" >/dev/null 2>&1 && [[ -s "${ref_xfm}" ]]; then
+      --convergence "[100x50,1e-4,10]" \
+      "${twin_cc_mask_args[@]}" >/dev/null 2>&1 && [[ -s "${ref_xfm}" ]]; then
       cp -f "${ref_xfm}" "${cand_xfm}"
     else
       cp -f "${init_flip}" "${cand_xfm}"
     fi
   done
 
-  local best_cc="999" best_cand="orig" scores="" cand cc
-  for cand in orig yaw180 yaw150 yaw210 pitch180 roll180; do
-    local cand_xfm="${chk_dir}/cand_${cand}${init_xfm_ext}"
+  # Choose interior erosion radius (prefer 2 voxels to match CC radius=2, so every 5x5x5 patch lies
+  # strictly inside f_fg ∩ w_fov with zero out-of-FOV padding or outer-silhouette contamination).
+  local ero_r=0
+  local ovl_e_test="${chk_dir}/ovl_orig_e${img_ext}"
+  local r_try e_mean
+  for r_try in 2 1; do
+    ImageMath 3 "${ovl_e_test}" ME "${ovl_orig}" "${r_try}" >/dev/null
+    e_mean=$(MeasureMinMaxMean 3 "${ovl_e_test}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+    if awk -v m="${e_mean:-0}" 'BEGIN{exit !(m > 0.005)}'; then
+      ero_r="${r_try}"
+      break
+    fi
+  done
+
+  # Score helper: computes (S, cc2_int, mi_all, ovl, int_ovl) for a candidate transform on (f_ev_n, m_ev_n).
+  # Joint score S = (-cc2_int) * (-mi_all) requires both interior structural alignment AND global
+  # whole-FOV silhouette agreement.
+  local orig_s="0" orig_cc="" orig_mi="" orig_ovl="${ovl_orig_mean:-0}"
+  local best_s="0" best_cand="orig" scores="" cand cc mi s_val ovl int_ovl
+  for cand in orig_init orig yaw180 yaw150 yaw210 pitch180 roll180; do
+    local cand_xfm
+    if [[ "${cand}" == "orig_init" ]]; then
+      cand_xfm="${chk_dir}/init_orig${init_xfm_ext}"
+    else
+      cand_xfm="${chk_dir}/cand_${cand}${init_xfm_ext}"
+    fi
     local w_cand="${chk_dir}/w_${cand}${img_ext}"
-    antsApplyTransforms -d 3 -i "${m_ev}" -r "${f_ev}" -t "${cand_xfm}" -o "${w_cand}" -n Linear >/dev/null
-    cc=$(MeasureImageSimilarity -d 3 -m "CC[${f_ev},${w_cand},1,4]" -x "${f_fg}" 2>/dev/null | tail -n 1 || echo "")
-    scores+="${cand}=${cc:-err} "
-    if awk -v a="${cc}" -v b="${best_cc}" 'BEGIN{exit !(a ~ /^[-+]?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/ && (a+0) < (b+0))}'; then
-      best_cc="${cc}"
+    local w_fov="${chk_dir}/wfov_${cand}${img_ext}"
+    local w_ovl="${chk_dir}/wovl_${cand}${img_ext}"
+    local w_int="${chk_dir}/wint_${cand}${img_ext}"
+    local eval_mask="${w_ovl}"
+    antsApplyTransforms -d 3 --default-value 0 -i "${m_ev_n}" -r "${f_ev_n}" -t "${cand_xfm}" -o "${w_cand}" -n Linear >/dev/null
+    antsApplyTransforms -d 3 --default-value 0 -i "${m_ones}" -r "${f_ev_n}" -t "${cand_xfm}" -o "${w_fov}" -n NearestNeighbor >/dev/null
+    ImageMath 3 "${w_ovl}" m "${f_fg}" "${w_fov}" >/dev/null
+    ovl=$(MeasureMinMaxMean 3 "${w_ovl}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+    if ((ero_r > 0)); then
+      ImageMath 3 "${w_int}" ME "${w_ovl}" "${ero_r}" >/dev/null
+      int_ovl=$(MeasureMinMaxMean 3 "${w_int}" | sed -n 's/.*Mean : \[\([^]]*\)\].*/\1/p')
+      eval_mask="${w_int}"
+    else
+      int_ovl="${ovl}"
+    fi
+    if awk -v m="${int_ovl:-0}" 'BEGIN{exit !(m > 0.002)}'; then
+      cc=$(MeasureImageSimilarity -d 3 -m "CC[${f_ev_n},${w_cand},1,2]" -x "${eval_mask}" 2>/dev/null | tail -n 1 || echo "")
+    else
+      cc=""
+    fi
+    mi=$(MeasureImageSimilarity -d 3 -m "Mattes[${f_ev_n},${w_cand},1,32,None]" 2>/dev/null | tail -n 1 || echo "")
+    s_val=$(awk -v c="${cc}" -v m="${mi}" '
+      function isnum(x) { return (x ~ /^[-+]?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/) }
+      BEGIN {
+        if (!isnum(c) || !isnum(m)) { print "0"; exit }
+        c += 0; m += 0
+        printf "%.6g", (c < 0 && m < 0) ? ((-c) * (-m)) : 0
+      }')
+    if [[ "${cand}" == "orig_init" ]]; then
+      # Keep the better of un-drifted shear-free orig and CC2-Rigid refined orig as the 6-DOF baseline
+      orig_s="${s_val}"
+      orig_cc="${cc}"
+      orig_mi="${mi}"
+      orig_ovl="${ovl:-${orig_ovl}}"
+      best_s="${s_val}"
+      continue
+    elif [[ "${cand}" == "orig" ]]; then
+      if awk -v s="${s_val}" -v os="${orig_s}" 'BEGIN{exit !(s + 0 > os + 0)}'; then
+        orig_s="${s_val}"
+        orig_cc="${cc}"
+        orig_mi="${mi}"
+        orig_ovl="${ovl:-${orig_ovl}}"
+        best_s="${s_val}"
+      fi
+      scores+="orig(S=${orig_s},cc2=${orig_cc:-err},mi=${orig_mi:-err}) "
+      continue
+    fi
+    scores+="${cand}(S=${s_val},cc2=${cc:-empty},mi=${mi:-err}) "
+    if awk \
+      -v s="${s_val}" -v os="${orig_s}" -v bs="${best_s}" \
+      -v cc="${cc}" -v occ="${orig_cc}" \
+      -v ovl="${ovl:-0}" -v oovl="${orig_ovl:-0}" -v iovl="${int_ovl:-0}" '
+      function isnum(x) { return (x ~ /^[-+]?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/) }
+      BEGIN {
+        if (!isnum(cc) || !isnum(s) || !isnum(os)) exit 1
+        occ = isnum(occ) ? (occ + 0) : 0
+        s += 0; os += 0; bs += 0; cc += 0; ovl += 0; oovl += 0; iovl += 0
+        # 1. Preserve foreground FOV overlap and non-empty interior
+        if (ovl <= 0.005 || iovl <= 0.002 || (oovl > 0.005 && ovl < 0.80 * oovl)) exit 1
+        # 2. Require clear interior CC2 improvement (>= 0.015) AND joint score S >= 1.15 * orig_S
+        if (!(cc < occ - 0.015 && s >= 1.15 * os && s > bs)) exit 1
+        exit 0
+      }'; then
+      best_s="${s_val}"
       best_cand="${cand}"
     fi
   done
 
-  info "--far 180-deg symmetry check (local CC): ${scores}(selected: ${best_cand})"
+  info "--far 180-deg symmetry check (6-DOF interior CC2 x MI, r=${ero_r}): ${scores}(selected: ${best_cand})"
 
   if [[ "${best_cand}" != "orig" ]]; then
     local win_init="${chk_dir}/cand_${best_cand}${init_xfm_ext}"
