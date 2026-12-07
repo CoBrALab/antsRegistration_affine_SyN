@@ -208,6 +208,7 @@ IMAGE_COLUMNS = [
 def manifest(data_dir: Path, datasets, jobs, use_subset=True):
     keep = select_subjects.load(SUBJECTS) if use_subset else None
     records = []
+    processed = set()
     for ds in datasets:
         fn = rules.RULES.get(ds)
         if fn is None:
@@ -216,6 +217,7 @@ def manifest(data_dir: Path, datasets, jobs, use_subset=True):
         if not (data_dir / "raw" / ds / ".fetched").exists():
             print(f"[manifest] {ds} not fetched, skipping", file=sys.stderr)
             continue
+        processed.add(ds)
         recs = list(fn(data_dir, ds))
         if keep is not None:
             recs = [r for r in recs if r["is_template"] == "yes"
@@ -228,9 +230,9 @@ def manifest(data_dir: Path, datasets, jobs, use_subset=True):
         rows = list(ex.map(lambda r: _header_row(r, data_dir), records))
     out = data_dir / "images.tsv"
     old = []
-    if out.exists() and datasets != list(rules.RULES):
+    if out.exists() and processed != set(rules.RULES):
         with open(out) as f:
-            old = [r for r in csv.DictReader(f, delimiter="\t") if r["dataset_id"] not in datasets]
+            old = [r for r in csv.DictReader(f, delimiter="\t") if r["dataset_id"] not in processed]
     with open(out, "w", newline="") as f:
         w = csv.DictWriter(f, IMAGE_COLUMNS, delimiter="\t", extrasaction="ignore", restval="",
                            lineterminator="\n")

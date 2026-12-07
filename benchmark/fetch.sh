@@ -66,11 +66,11 @@ s3_meanref() {
   # REGEX (one run per subject), download it, write a 3D reference with tools/meanref.py
   # (MODE bold: temporal mean; b0: mean of b<=50 volumes, needs the sibling .bval) to
   # OUT/derivatives/meanref/, then delete the 4D series.
-  local id=$1 base=$2 out=$3 mode=$4 regex=$5 s key name stem ref tmp bucket
+  local id=$1 base=$2 out=$3 mode=$4 regex=$5 s listing key name stem ref tmp bucket
   mkdir -p "$out/derivatives/meanref"
   for s in $(subjects "$id"); do
-    key=$(aws s3 ls --no-sign-request --recursive "${base}/sub-${s}/" | awk '{print $4}' |
-          grep -E "$regex" | sort | head -1) || true
+    listing=$(aws s3 ls --no-sign-request --recursive "${base}/sub-${s}/")
+    key=$(awk '{print $4}' <<< "$listing" | grep -E "$regex" | sort | head -1 || true)
     [[ -n "$key" ]] || { echo "  no ${mode} run for sub-${s}"; continue; }
     name=$(basename "$key"); stem=${name%.nii.gz}; stem=${stem%.nii}
     if [[ $mode == bold ]]; then ref="${stem%_bold}_desc-mean_bold.nii.gz"
@@ -122,7 +122,7 @@ h_mindboggle101() {
   # extract only those subject folders, delete the tarball.
   "${HELPER[@]}" dataverse doi:10.7910/DVN/HMQKCK "$1" --only label_definitions.txt \
     label-issues_201903.txt subject_list_Mindboggle101.txt subject_sources_Mindboggle101.txt
-  local s cohort tb stamp
+  local s cohort tb stamp want_sorted
   declare -A want=()
   for s in $(subjects h_mindboggle101); do
     cohort=${s%-*}; [[ $cohort == Twins-2 ]] && cohort=Extra-18
@@ -130,13 +130,14 @@ h_mindboggle101() {
   done
   for cohort in "${!want[@]}"; do
     stamp="$1/.${cohort}_volumes.extracted"
-    [[ -f "$stamp" ]] && continue
+    want_sorted=$(printf '%s\n' ${want[$cohort]} | sort)
+    [[ -f "$stamp" && "$(cat "$stamp")" == "$want_sorted" ]] && continue
     tb="${cohort}_volumes.tar.gz"
     "${HELPER[@]}" dataverse doi:10.7910/DVN/HMQKCK "$1" --only "$tb"
     for s in ${want[$cohort]}; do
       tar -xzf "$1/$tb" -C "$1" --warning=no-unknown-keyword "${cohort}_volumes/${s}"
     done
-    date -Iseconds > "$stamp"
+    printf '%s\n' "$want_sorted" > "$stamp"
     rm -f "$1/$tb"
   done
 }
@@ -233,8 +234,14 @@ q_madi700() {
   s3_meanref q_madi700 s3://fcp-indi/data/Projects/INDI/PRIME/BORDEAUX24 "$1" b0 '/dwi/.*_dwi\.nii\.gz$'
 }
 q_mircen_macset() {
+  local sha
+  sha=$(curl -fsSL https://www.nitrc.org/frs/download.php/10187/mircen_macset.tar.gz.sha256 | awk 'NR==1{print $1}')
+  [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || {
+    echo "q_mircen_macset: failed to fetch valid sha256 (got '${sha}')" >&2
+    return 1
+  }
   "${HELPER[@]}" url https://www.nitrc.org/frs/download.php/10184/mircen_macset.tar.gz "$1/mircen_macset.tar.gz" \
-    --sha256 "$(curl -sL https://www.nitrc.org/frs/download.php/10187/mircen_macset.tar.gz.sha256 | awk '{print $1}')"
+    --sha256 "$sha"
 }
 q_ds003989() {
   openneuro_anat q_ds003989 ds003989 "$1"
@@ -247,13 +254,18 @@ q_sbri() {
     https://raw.githubusercontent.com/HumanBrainED/NHP-BrainExtraction/master/PRIME-DE_BrainMask/brainmasks/brainmask_T1w_136macaques.tar \
     "$1/brainmask_T1w_136macaques.tar"
   # Rest BOLD (run-1) of the cohort subjects, from the tarball: mean, then delete the 4D.
-  local s m ref
+  local s m ref members
   mkdir -p "$1/derivatives/meanref"
+  members=$(tar -tzf "$1/sbri.tar.gz")
   for s in $(subjects q_sbri); do
     m="site-sbri/sub-${s}/ses-001/func/sub-${s}_ses-001_task-rest_run-1_bold.nii.gz"
     ref="sub-${s}_ses-001_task-rest_run-1_desc-mean_bold.nii.gz"
     [[ -f "$1/derivatives/meanref/$ref" ]] && continue
-    tar -xzf "$1/sbri.tar.gz" -C "$1/derivatives/meanref" "$m" 2>/dev/null || { echo "  no BOLD for sub-${s}"; continue; }
+    if ! grep -Fxq "$m" <<< "$members"; then
+      echo "  no BOLD for sub-${s}"
+      continue
+    fi
+    tar -xzf "$1/sbri.tar.gz" -C "$1/derivatives/meanref" "$m"
     "${MEANREF[@]}" bold "$1/derivatives/meanref/$m" "$1/derivatives/meanref/$ref"
     rm -rf "$1/derivatives/meanref/site-sbri"
   done
@@ -354,6 +366,7 @@ for t in "${targets[@]}"; do
   if [[ $rc -eq 0 ]]; then
     date -Iseconds > "${DATA_DIR}/raw/${t}/.fetched"
   else
+    rm -f "${DATA_DIR}/raw/${t}/.fetched"
     failed+=("$t")
   fi
 done

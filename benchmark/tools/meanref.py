@@ -13,7 +13,10 @@ the 4th dimension removed, so header quirks of the source are preserved as test
 conditions. Data are written as float32.
 """
 import argparse
+import os
 import sys
+import uuid
+from pathlib import Path
 
 import nibabel as nib
 import numpy as np
@@ -55,8 +58,18 @@ def main():
     hdr["scl_slope"], hdr["scl_inter"] = 1.0, 0.0
     out = nib.Nifti1Image(data.astype(np.float32), None, header=hdr)
     # Without an explicit affine nibabel takes geometry from the copied header,
-    # preserving qform/sform and their codes exactly.
-    nib.save(out, a.out)
+    # preserving qform/sform and their codes exactly. Write atomically via a sibling
+    # temp file so an interrupted write never leaves a truncated output at a.out.
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ext = ".nii.gz" if out_path.name.endswith(".nii.gz") else ".nii"
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp{ext}")
+    try:
+        nib.save(out, str(tmp_path))
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"{a.out}: mean of {idx.size}/{n} volumes")
 
 

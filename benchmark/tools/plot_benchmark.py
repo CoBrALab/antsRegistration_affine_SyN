@@ -321,41 +321,63 @@ def render_comparison(baseline_dir: Path, candidate_dir: Path, out_png: Path, ou
     # ---- KPI Summary Cards (y = 68..174) ----
     b_ok = [p for p in pids if b_by[p]["status"] == "ok"]
     c_ok = [p for p in pids if c_by[p]["status"] == "ok"]
+    both_ok = [p for p in pids if b_by[p]["status"] == "ok" and c_by[p]["status"] == "ok"]
+    both_ok_set = set(both_ok)
     b_valid_sim = [p for p in b_ok if _fval(b_by[p].get("ngf")) is not None]
     c_valid_sim = [p for p in c_ok if _fval(c_by[p].get("ngf")) is not None]
 
-    tb_all = [_fval(b_by[p]["runtime_s"]) for p in pids if b_by[p]["status"] == "ok"]
-    tc_all = [_fval(c_by[p]["runtime_s"]) for p in pids if c_by[p]["status"] == "ok"]
-    tb_sum = sum(x for x in tb_all if x is not None)
-    tc_sum = sum(x for x in tc_all if x is not None)
+    # Compute every side-by-side aggregate over strictly paired both_ok subsets so failures on
+    # either side never bias total compute time, median speedups, folding counts, or GT medians.
+    paired_times = [
+        (_fval(b_by[p].get("runtime_s")), _fval(c_by[p].get("runtime_s")))
+        for p in both_ok
+    ]
+    paired_times = [(tb, tc) for tb, tc in paired_times if tb is not None and tc is not None]
+    tb_paired = [tb for tb, _ in paired_times]
+    tc_paired = [tc for _, tc in paired_times]
+    tb_sum = sum(tb_paired)
+    tc_sum = sum(tc_paired)
     tot_speedup = (tb_sum / tc_sum) if tc_sum > 0 else float("nan")
 
-    speedups = []
-    for p in pids:
-        tb, tc = _fval(b_by[p].get("runtime_s")), _fval(c_by[p].get("runtime_s"))
-        if b_by[p]["status"] == "ok" and c_by[p]["status"] == "ok" and tb and tc and tc > 0:
-            speedups.append(tb / tc)
+    speedups = [tb / tc for tb, tc in paired_times if tb > 0 and tc > 0]
     med_sp = _med(speedups) or 1.0
     pct_faster = 100.0 * sum(s > 1.0 for s in speedups) / max(len(speedups), 1)
 
-    b_folds = [_fval(b_by[p].get("jac_neg_frac")) for p in b_ok if _fval(b_by[p].get("jac_neg_frac")) is not None]
-    c_folds = [_fval(c_by[p].get("jac_neg_frac")) for p in c_ok if _fval(c_by[p].get("jac_neg_frac")) is not None]
+    paired_folds = [
+        (_fval(b_by[p].get("jac_neg_frac")), _fval(c_by[p].get("jac_neg_frac")))
+        for p in both_ok
+    ]
+    paired_folds = [(fb, fc) for fb, fc in paired_folds if fb is not None and fc is not None]
+    b_folds = [fb for fb, _ in paired_folds]
+    c_folds = [fc for _, fc in paired_folds]
     b_nfold = sum(x > 0 for x in b_folds)
     c_nfold = sum(x > 0 for x in c_folds)
 
     dice_kinds = {"dice", "sparse_dice", "tmpl_dice", "mask_dice"}
-    b_dice = [_fval(b_by[p].get("value")) for p in pids if b_by[p].get("metric") in dice_kinds]
-    c_dice = [_fval(c_by[p].get("value")) for p in pids if c_by[p].get("metric") in dice_kinds]
-    i_dice = [_fval(c_by[p].get("baseline") or b_by[p].get("baseline")) for p in pids if c_by[p].get("metric") in dice_kinds]
-    b_tre = [_fval(b_by[p].get("value")) for p in pids if b_by[p].get("metric") in {"tre", "tmpl_tre"}]
-    c_tre = [_fval(c_by[p].get("value")) for p in pids if c_by[p].get("metric") in {"tre", "tmpl_tre"}]
+    paired_dice = [
+        (_fval(b_by[p].get("value")), _fval(c_by[p].get("value")),
+         _fval(c_by[p].get("baseline") or b_by[p].get("baseline")))
+        for p in both_ok if c_by[p].get("metric") in dice_kinds
+    ]
+    paired_dice = [(vb, vc, vi) for vb, vc, vi in paired_dice if vb is not None and vc is not None]
+    b_dice = [vb for vb, _, _ in paired_dice]
+    c_dice = [vc for _, vc, _ in paired_dice]
+    i_dice = [vi for _, _, vi in paired_dice if vi is not None]
+
+    paired_tre = [
+        (_fval(b_by[p].get("value")), _fval(c_by[p].get("value")))
+        for p in both_ok if c_by[p].get("metric") in {"tre", "tmpl_tre"}
+    ]
+    paired_tre = [(vb, vc) for vb, vc in paired_tre if vb is not None and vc is not None]
+    b_tre = [vb for vb, _ in paired_tre]
+    c_tre = [vc for _, vc in paired_tre]
 
     paired_gcc = [_fval(c_by[p].get("grad_cc")) - _fval(b_by[p].get("grad_cc"))
-                  for p in pids if _fval(c_by[p].get("grad_cc")) is not None and _fval(b_by[p].get("grad_cc")) is not None]
+                  for p in both_ok if _fval(c_by[p].get("grad_cc")) is not None and _fval(b_by[p].get("grad_cc")) is not None]
     paired_ncc = [_fval(c_by[p].get("ncc")) - _fval(b_by[p].get("ncc"))
-                  for p in pids if _fval(c_by[p].get("ncc")) is not None and _fval(b_by[p].get("ncc")) is not None]
+                  for p in both_ok if _fval(c_by[p].get("ncc")) is not None and _fval(b_by[p].get("ncc")) is not None]
     paired_ngf = [_fval(c_by[p].get("ngf")) - _fval(b_by[p].get("ngf"))
-                  for p in pids if _fval(c_by[p].get("ngf")) is not None and _fval(b_by[p].get("ngf")) is not None]
+                  for p in both_ok if _fval(c_by[p].get("ngf")) is not None and _fval(b_by[p].get("ngf")) is not None]
     gcc_w = sum(d > 0.001 for d in paired_gcc)
     gcc_l = sum(d < -0.001 for d in paired_gcc)
     gcc_t = len(paired_gcc) - gcc_w - gcc_l
@@ -363,7 +385,7 @@ def render_comparison(baseline_dir: Path, candidate_dir: Path, out_png: Path, ou
     kpis = [
         ("Valid Registrations",
          f"{len(c_valid_sim)}/{len(pids)}  vs  {len(b_valid_sim)}/{len(pids)}",
-         f"Status ok: {len(c_ok)} Ours vs {len(b_ok)} SyN.sh",
+         f"Status ok: {len(c_ok)} Ours vs {len(b_ok)} SyN.sh ({len(both_ok)} paired)",
          GREEN_GOOD if len(c_valid_sim) >= len(b_valid_sim) else RED_BAD),
         ("Total Pair Compute Time",
          f"{tot_speedup:.2f}x faster" if not math.isnan(tot_speedup) else "n/a",
@@ -371,7 +393,7 @@ def render_comparison(baseline_dir: Path, candidate_dir: Path, out_png: Path, ou
          GREEN_GOOD if tot_speedup >= 1.05 else INK_DARK),
         ("Per-Pair Speedup",
          f"{med_sp:.2f}x median",
-         f"Med: {_fmt(_med(tc_all),1)}s vs {_fmt(_med(tb_all),1)}s ({pct_faster:.0f}% faster)",
+         f"Med: {_fmt(_med(tc_paired),1)}s vs {_fmt(_med(tb_paired),1)}s ({pct_faster:.0f}% faster)",
          GREEN_GOOD if med_sp >= 1.05 else INK_DARK),
         ("Paired Similarity (Ours - SyN)",
          f"gCC {gcc_w}W / {gcc_t}T / {gcc_l}L",
@@ -525,18 +547,24 @@ def render_comparison(baseline_dir: Path, candidate_dir: Path, out_png: Path, ou
             if vb is not None or vc is not None:
                 overlap_triples.append((p, c_by[p]["species"], m, vi, vb, vc))
     # Also include tmpl_groups.tsv summary points if individual tmpl_dice values were empty
-    b_tg = {(g["metric"], g.get("direction", "fwd"), g["template"], g["eval"]): g
-            for g in base_tmpl if g["metric"] == "tmpl_dice"}
-    c_tg = {(g["metric"], g.get("direction", "fwd"), g["template"], g["eval"]): g
-            for g in cand_tmpl if g["metric"] == "tmpl_dice"}
-    for gk in sorted(b_tg.keys() | c_tg.keys()):
-        gb, gc = b_tg.get(gk, {}), c_tg.get(gk, {})
-        # Only add synthetic group entry if not already covered in overlap_triples
-        if not any(t[2] == "tmpl_dice" for t in overlap_triples):
+    if not any(t[2] == "tmpl_dice" for t in overlap_triples):
+        b_tg = {(g["metric"], g.get("direction", "fwd"), g["template"], g["eval"], g.get("split", "")): g
+                for g in base_tmpl if g["metric"] == "tmpl_dice"}
+        c_tg = {(g["metric"], g.get("direction", "fwd"), g["template"], g["eval"], g.get("split", "")): g
+                for g in cand_tmpl if g["metric"] == "tmpl_dice"}
+        tpl_species = {}
+        for p in pids:
+            r = c_by[p]
+            if r.get("metric") == "tmpl_dice":
+                tpl_species[r.get("fixed", "")] = r.get("species", "")
+                tpl_species[r.get("moving", "")] = r.get("species", "")
+        for gk in sorted(b_tg.keys() | c_tg.keys()):
+            gb, gc = b_tg.get(gk, {}), c_tg.get(gk, {})
             vi = _fval(gc.get("mean_identity") or gb.get("mean_identity"))
             vb = _fval(gb.get("mean_value"))
             vc = _fval(gc.get("mean_value"))
-            overlap_triples.append((f"{gk[2]}:{gk[1]}", "mouse", "tmpl_dice", vi, vb, vc))
+            sp_g = tpl_species.get(gk[2], "other")
+            overlap_triples.append((f"{gk[2]}:{gk[1]}:{gk[4]}", sp_g, "tmpl_dice", vi, vb, vc))
 
     y_dice_px = lambda v: by1 - np.clip(v, 0.0, 1.02) / 1.02 * (by1 - by0)
     for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
@@ -941,23 +969,25 @@ def render_comparison(baseline_dir: Path, candidate_dir: Path, out_png: Path, ou
             continue
         if g_key == "ALL":
             draw.line([(1470 * S, ry_row - 3 * S), (2164 * S, ry_row - 3 * S)], fill=INK_MED, width=S)
-        tb_sp = _med([_fval(b_by[p]["runtime_s"]) for p in sp_pids if b_by[p]["status"] == "ok"])
-        tc_sp = _med([_fval(c_by[p]["runtime_s"]) for p in sp_pids if c_by[p]["status"] == "ok"])
-        spx_sp = _med([_fval(b_by[p]["runtime_s"]) / _fval(c_by[p]["runtime_s"])
-                       for p in sp_pids
-                       if b_by[p]["status"] == "ok" and c_by[p]["status"] == "ok"
-                       and _fval(b_by[p]["runtime_s"]) and _fval(c_by[p]["runtime_s"])])
+        sp_both = [p for p in sp_pids if p in both_ok_set]
+        sp_times = [(_fval(b_by[p]["runtime_s"]), _fval(c_by[p]["runtime_s"])) for p in sp_both]
+        sp_times = [(tb, tc) for tb, tc in sp_times if tb is not None and tc is not None]
+        tb_sp = _med([tb for tb, _ in sp_times])
+        tc_sp = _med([tc for _, tc in sp_times])
+        spx_sp = _med([tb / tc for tb, tc in sp_times if tb > 0 and tc > 0])
         bold_r = (g_key == "ALL")
         f_r = _font(9.6 * S, bold=bold_r)
         sp_col = _sp_color(g_key) if g_key in SPECIES_COLORS else (INK_DARK if g_key == "ALL" else INK_MED)
         draw.text((col_x[0] * S, ry_row), g_lbl, fill=sp_col, font=_font(9.6 * S, bold=(g_key not in ("FWD", "REV"))))
-        draw.text((col_x[1] * S, ry_row), str(len(sp_pids)), fill=INK_DARK, font=f_r)
+        draw.text((col_x[1] * S, ry_row), str(len(sp_both)), fill=INK_DARK, font=f_r)
         t_cell = f"{_fmt(tb_sp,1)}->{_fmt(tc_sp,1)}s ({_fmt(spx_sp,2)}x)"
         draw.text((col_x[2] * S, ry_row), t_cell,
                   fill=GREEN_GOOD if (spx_sp and spx_sp >= 1.05) else INK_DARK, font=f_r)
         for ci, mk in ((3, "ngf"), (4, "grad_cc"), (5, "ncc"), (6, "nmi")):
-            mb_s = _med([_fval(b_by[p].get(mk)) for p in sp_pids])
-            mc_s = _med([_fval(c_by[p].get(mk)) for p in sp_pids])
+            paired_m = [(_fval(b_by[p].get(mk)), _fval(c_by[p].get(mk))) for p in sp_both]
+            paired_m = [(vb, vc) for vb, vc in paired_m if vb is not None and vc is not None]
+            mb_s = _med([vb for vb, _ in paired_m])
+            mc_s = _med([vc for _, vc in paired_m])
             c_txt = f"{_fmt(mb_s,2)}->{_fmt(mc_s,2)}"
             col_m = GREEN_GOOD if (mb_s is not None and mc_s is not None and mc_s > mb_s + 0.002) else INK_DARK
             draw.text((col_x[ci] * S, ry_row), c_txt, fill=col_m, font=f_r)

@@ -41,12 +41,16 @@ def _get_json(url):
 
 
 def _download(url, dest, size=None):
-    """Resumable download to dest. Skips if dest already has the expected size."""
+    """Resumable download to dest. Verifies written byte count against Content-Length / size
+    before promoting .part to dest so truncated transfers stay resumable."""
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     if size is not None and os.path.exists(dest) and os.path.getsize(dest) == size:
         return False
     part = dest + ".part"
     have = os.path.getsize(part) if os.path.exists(part) else 0
+    if size is not None and have == size:
+        os.replace(part, dest)
+        return True
     headers = dict(UA)
     if have:
         headers["Range"] = f"bytes={have}-"
@@ -56,9 +60,24 @@ def _download(url, dest, size=None):
         if ctype.startswith("text/html") and not url.endswith((".html", ".htm")):
             # Login walls / interstitials (e.g. NITRC) answer 200 with an HTML page.
             sys.exit(f"refusing HTML response for {url} (login or agreement required?)")
-        mode = "ab" if have and r.status == 206 else "wb"
+        resumed = bool(have and r.status == 206)
+        mode = "ab" if resumed else "wb"
+        base_offset = have if resumed else 0
+        cl_hdr = r.headers.get("Content-Length")
+        expected_cl = (base_offset + int(cl_hdr)) if cl_hdr and cl_hdr.strip().isdigit() else None
         with open(part, mode) as f:
             shutil.copyfileobj(r, f, length=1 << 22)
+    got_size = os.path.getsize(part)
+    if expected_cl is not None and got_size != expected_cl:
+        raise OSError(
+            f"truncated download for {url}: got {got_size} bytes, expected {expected_cl} "
+            f"(kept {part} for resume)"
+        )
+    if size is not None and got_size != size:
+        raise OSError(
+            f"size mismatch for {url}: got {got_size} bytes, expected {size} "
+            f"(kept {part} for resume)"
+        )
     os.replace(part, dest)
     return True
 
@@ -120,6 +139,10 @@ def dataverse(pid, dest_dir, only):
 
 
 def url(src, dest, sha256=None, md5=None):
+    if sha256 is not None and not sha256.strip():
+        sys.exit(f"refusing empty --sha256 for {src}")
+    if md5 is not None and not md5.strip():
+        sys.exit(f"refusing empty --md5 for {src}")
     print(f"[url] {src}", flush=True)
     if not os.path.exists(dest):
         _download(src, dest)

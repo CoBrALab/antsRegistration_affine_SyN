@@ -292,13 +292,15 @@ def build(data_dir, bench_dir):
     for r in readable.values():
         if r["is_template"] == "no":
             by_ds[r["dataset_id"]].append(r)
-    templates = {k for k, v in readable.items() if v["is_template"] == "yes"}
 
     pairs = []
 
     def add(ptype, mov, fix, split, notes="", args="", mextra="", fextra=""):
         m, f = readable[mov], readable[fix]
-        ev, mgt, fgt = evaluate(derived, mov, fix, fix_is_template=f["is_template"] == "yes")
+        ev, mgt, fgt = evaluate(
+            derived, mov, fix,
+            fix_is_template=(f["is_template"] == "yes" and ptype != "tpl2tpl"),
+        )
         same_session = m["subject"] == f["subject"] and m["session"] == f["session"]
         frame_ok, frame_why = shared_frame(m, f)
         if ptype in ("xcontrast", "func2struct", "dwi2struct") and ev in ("none", "mask_dice") \
@@ -453,6 +455,21 @@ def build(data_dir, bench_dir):
             "pair_type": "header", "species": r["species"], "dataset_id": r["dataset_id"],
             "moving": r["image_id"], "fixed": "", "eval": "none", "split": "stress",
             "moving_path": r["path"], "notes": "ITK cannot read header as distributed"})
+
+    # Demote singleton template-mediated groups: aggregate() requires >= 2 subjects in the same
+    # (metric, fixed_template, eval, split) group to compute pairwise overlap or LOO dispersion.
+    tmpl_counts = defaultdict(int)
+    for p in pairs:
+        kind = p["eval"].split(":")[0]
+        if kind in ("tmpl_dice", "tmpl_tre"):
+            tmpl_counts[(kind, p["fixed"], p["eval"], p["split"])] += 1
+    for p in pairs:
+        kind = p["eval"].split(":")[0]
+        if kind in ("tmpl_dice", "tmpl_tre") and tmpl_counts[(kind, p["fixed"], p["eval"], p["split"])] < 2:
+            if p["moving_mask"] and p["fixed_mask"]:
+                p["eval"], p["moving_gt"], p["fixed_gt"] = "mask_dice", p["moving_mask"], p["fixed_mask"]
+            else:
+                p["eval"], p["moving_gt"], p["fixed_gt"] = "none", "", ""
 
     # ---- tiers
     rank = defaultdict(list)

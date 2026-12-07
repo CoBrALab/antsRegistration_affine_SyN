@@ -16,6 +16,7 @@
 # ARG_OPTIONAL_SINGLE([initial-transform],[],[Initial moving transformation for registration. Can be one of: 'com-masks', 'com', 'cov', 'origin', 'antsai', 'none', or a transform filename, comma separated initializations are applied like a stack, last in list first],[com-masks])
 # ARG_OPTIONAL_SINGLE([linear-type],[],[Type of linear transform],[affine])
 # ARG_TYPE_GROUP_SET([lineargroup],[LINEAR],[linear-type],[rigid,lsq6,similarity,lsq9,affine,lsq12])
+# ARG_OPTIONAL_SINGLE([unit-scale],[],[Moving-to-fixed header physical unit scale ('auto' detects 10^n mismatches corroborated by spacing, 'none' disables normalization, or a positive scale factor such as '10' or '0.001')],[auto])
 
 # ARG_OPTIONAL_BOOLEAN([far],[],[Images have different bulk orientations or large pose/scale offsets, bootstrap linear registration with antsAI multi-start search],[])
 # ARG_OPTIONAL_BOOLEAN([close],[],[Images are close in space and similarity, skip large scale pyramid search],[])
@@ -126,6 +127,7 @@ _arg_resampled_output=()
 _arg_resampled_linear_output=()
 _arg_initial_transform="com-masks"
 _arg_linear_type="affine"
+_arg_unit_scale="auto"
 _arg_far="off"
 _arg_close="off"
 _arg_rough="off"
@@ -163,7 +165,7 @@ _arg_debug="off"
 print_help()
 {
   printf '%s\n' "A wrapper around antsRegistration providing optimized registration pyramids"
-  printf 'Usage: %s [-h|--help] [--moving-mask <arg>] [--fixed-mask <arg>] [--(no-)mask-all-linear] [--(no-)mask-extract] [--(no-)keep-mask-after-extract] [-o|--resampled-output <arg>] [--resampled-linear-output <arg>] [--initial-transform <arg>] [--linear-type <LINEAR>] [--(no-)far] [--(no-)close] [--(no-)rough] [--fixed <arg>] [--moving <arg>] [--weights <arg>] [--convergence <arg>] [--(no-)skip-linear] [--linear-metric <arg>] [--linear-shrink-factors <arg>] [--linear-smoothing-sigmas <arg>] [--linear-convergence <arg>] [--final-iterations-linear <arg>] [--(no-)kmeans-transformed-linear] [--(no-)skip-nonlinear] [--syn-control <arg>] [--syn-metric <arg>] [--syn-shrink-factors <arg>] [--syn-smoothing-sigmas <arg>] [--syn-convergence <arg>] [--final-iterations-nonlinear <arg>] [--(no-)histogram-matching] [--winsorize-image-intensities <arg>] [--(no-)reproducibility] [--random-seed <arg>] [--(no-)fast] [--(no-)float] [--(no-)float-linear] [--(no-)float-nonlinear] [-c|--(no-)clobber] [-v|--(no-)verbose] [-d|--(no-)debug] <movingfile> <fixedfile> <outputbasename>\n' "$(basename "$0")"
+  printf 'Usage: %s [-h|--help] [--moving-mask <arg>] [--fixed-mask <arg>] [--(no-)mask-all-linear] [--(no-)mask-extract] [--(no-)keep-mask-after-extract] [-o|--resampled-output <arg>] [--resampled-linear-output <arg>] [--initial-transform <arg>] [--linear-type <LINEAR>] [--unit-scale <arg>] [--(no-)far] [--(no-)close] [--(no-)rough] [--fixed <arg>] [--moving <arg>] [--weights <arg>] [--convergence <arg>] [--(no-)skip-linear] [--linear-metric <arg>] [--linear-shrink-factors <arg>] [--linear-smoothing-sigmas <arg>] [--linear-convergence <arg>] [--final-iterations-linear <arg>] [--(no-)kmeans-transformed-linear] [--(no-)skip-nonlinear] [--syn-control <arg>] [--syn-metric <arg>] [--syn-shrink-factors <arg>] [--syn-smoothing-sigmas <arg>] [--syn-convergence <arg>] [--final-iterations-nonlinear <arg>] [--(no-)histogram-matching] [--winsorize-image-intensities <arg>] [--(no-)reproducibility] [--random-seed <arg>] [--(no-)fast] [--(no-)float] [--(no-)float-linear] [--(no-)float-nonlinear] [-c|--(no-)clobber] [-v|--(no-)verbose] [-d|--(no-)debug] <movingfile> <fixedfile> <outputbasename>\n' "$(basename "$0")"
   printf '\t%s\n' "<movingfile>: The moving image"
   printf '\t%s\n' "<fixedfile>: The fixed image"
   printf '\t%s\n' "<outputbasename>: The basename for the output transforms"
@@ -177,6 +179,7 @@ print_help()
   printf '\t%s\n' "--resampled-linear-output: Output resampled file(s) with only linear transform, repeat for resampling multispectral outputs (empty by default)"
   printf '\t%s\n' "--initial-transform: Initial moving transformation for registration. Can be one of: 'com-masks', 'com', 'cov', 'origin', 'antsai', 'none', or a transform filename, comma separated initializations are applied like a stack, last in list first (default: 'com-masks')"
   printf '\t%s\n' "--linear-type: Type of linear transform. Can be one of: 'rigid', 'lsq6', 'similarity', 'lsq9', 'affine' and 'lsq12' (default: 'affine')"
+  printf '\t%s\n' "--unit-scale: Moving-to-fixed header physical unit scale ('auto' detects 10^n mismatches corroborated by spacing, 'none' disables normalization, or a positive scale factor such as '10' or '0.001') (default: 'auto')"
   printf '\t%s\n' "--far, --no-far: Images have different bulk orientations or large pose/scale offsets, bootstrap linear registration with antsAI multi-start search (off by default)"
   printf '\t%s\n' "--close, --no-close: Images are close in space and similarity, skip large scale pyramid search (off by default)"
   printf '\t%s\n' "--rough, --no-rough: Skip fine-resolution alignment, only perform rough parts of scale pyramid (off by default)"
@@ -290,6 +293,14 @@ parse_commandline()
         ;;
       --linear-type=*)
         _arg_linear_type="$(lineargroup "${_key##--linear-type=}" "linear-type")" || exit 1
+        ;;
+      --unit-scale)
+        test $# -lt 2 && die "Missing value for the optional argument '$_key'." 1
+        _arg_unit_scale="$2"
+        shift
+        ;;
+      --unit-scale=*)
+        _arg_unit_scale="${_key##--unit-scale=}"
         ;;
       --no-far|--far)
         _arg_far="on"
@@ -767,8 +778,64 @@ compute_mi_bins() {
 #        physical widths when their native spacings differ (itkImageRegistrationMethodv4.hxx), mm
 #        smoothing matches both images at identical isotropic physical spatial bandwidths.
 #
+# Detect decimal (10^n, |n| >= 1) physical header unit mismatches between fixed and moving images
+# (e.g., 25 um = "25 mm" Allen CCF rodent atlases vs 0.03-0.1 mm NIfTIs, or 10x SPM-scaled headers)
+# without misfiring on legitimate small-FOV ROI crops, thin slabs, or whole-body-to-brain pairs.
+#
+# Output: "gm_fixed_fov gm_moving_fov fov_ratio unit_ratio has_unit_mismatch"
+#
+# In 'auto' mode, a unit mismatch is flagged ONLY when:
+#   1. Geometric-mean FOV ratio is within 0.30 dex (~2.0x) of a decimal power 10^n (|n| >= 1), AND
+#   2. Geometric-mean voxel-spacing ratio moves in the same direction (same sign as n), has
+#      magnitude >= 0.50 dex (>= 3.16x spacing ratio, rejecting same- or 2x-resolution crops/slabs),
+#      and lies within 0.70 dex (~5x) of 10^n (accommodating normal resolution differences).
+# Callers can disable automatic detection with '--unit-scale none' (or '1') or force a factor.
+detect_unit_mismatch() {
+  local f_sz="$1"
+  local f_sp="$2"
+  local m_sz="$3"
+  local m_sp="$4"
+  local opt="${5:-auto}"
+
+  awk -v f_sz="$f_sz" -v f_sp="$f_sp" -v m_sz="$m_sz" -v m_sp="$m_sp" -v opt="$opt" '
+  BEGIN {
+    split(f_sz, fsz, "x"); split(f_sp, fsp, "x")
+    split(m_sz, msz, "x"); split(m_sp, msp, "x")
+    gf = (fsz[1]*fsp[1] * fsz[2]*fsp[2] * fsz[3]*fsp[3]) ^ (1.0 / 3.0)
+    gm = (msz[1]*msp[1] * msz[2]*msp[2] * msz[3]*msp[3]) ^ (1.0 / 3.0)
+    spf = (fsp[1] * fsp[2] * fsp[3]) ^ (1.0 / 3.0)
+    spm = (msp[1] * msp[2] * msp[3]) ^ (1.0 / 3.0)
+    r = (gf > 0) ? (gm / gf) : 1.0
+    sr = (spf > 0) ? (spm / spf) : 1.0
+    ur = 1.0
+    um = 0
+    if (opt == "none") {
+      ur = 1.0; um = 0
+    } else if (opt != "auto") {
+      ur = opt + 0.0
+      um = (ur > 0 && (ur > 1.000001 || ur < 0.999999)) ? 1 : 0
+      if (um == 0) ur = 1.0
+    } else if (r > 0 && sr > 0) {
+      log_r = log(r) / log(10.0)
+      n10 = (log_r >= 0) ? int(log_r + 0.5) : int(log_r - 0.5)
+      diff_fov = log_r - n10
+      if (diff_fov < 0) diff_fov = -diff_fov
+      log_sp = log(sr) / log(10.0)
+      abs_sp = (log_sp < 0) ? -log_sp : log_sp
+      diff_sp = log_sp - n10
+      if (diff_sp < 0) diff_sp = -diff_sp
+      same_dir = ((n10 > 0 && log_sp > 0) || (n10 < 0 && log_sp < 0))
+      if (n10 != 0 && diff_fov <= 0.30 && same_dir && abs_sp >= 0.50 && diff_sp <= 0.70) {
+        ur = 10.0 ^ n10
+        um = 1
+      }
+    }
+    printf "%.8g %.8g %.8g %.8g %d\n", gf, gm, r, ur, um
+  }'
+}
+
 # Usage:
-#   scale_space_params <mode:linear|syn> <fixed_size> <fixed_spacing> <moving_size> <moving_spacing> <close:on|off> <rough:on|off>
+#   scale_space_params <mode:linear|syn> <fixed_size> <fixed_spacing> <moving_size> <moving_spacing> <close:on|off> <rough:on|off> [unit_scale_opt]
 # Echoes (one level per line, sorted coarse-to-fine):
 #   "<shrink> <sigma_mm> <rel_shrink> <virt_voxels>"
 scale_space_params() {
@@ -779,11 +846,15 @@ scale_space_params() {
   local m_spacing=${5:-$f_spacing}
   local close=${6:-off}
   local rough=${7:-off}
+  local unit_opt=${8:-${effective_unit_scale:-${_arg_unit_scale:-auto}}}
+  local _gf _gm _fr unit_ratio has_um
+  read -r _gf _gm _fr unit_ratio has_um < <(detect_unit_mismatch "$f_size" "$f_spacing" "$m_size" "$m_spacing" "$unit_opt")
 
   # Note: avoid naming awk variables 'close' (collides with gawk builtin close())
   awk -v mode="$mode" -v f_size="$f_size" -v f_sp="$f_spacing" \
       -v m_size="$m_size" -v m_sp="$m_spacing" \
-      -v is_close="$close" -v is_rough="$rough" '
+      -v is_close="$close" -v is_rough="$rough" \
+      -v unit_ratio="$unit_ratio" -v has_um="$has_um" '
   BEGIN {
     fwhm_to_sigma = 2.0 * sqrt(2.0 * log(2.0))
     split(f_size, fsz, "x")
@@ -801,21 +872,7 @@ scale_space_params() {
       mfov[i] = msz[i] * msp[i]
     }
 
-    # Detect extreme physical FOV mismatches (>3.5x or <1/3.5x in geometric-mean FOV) caused by
-    # non-standard NIfTI/NRRD header unit conventions (e.g., 25 um = "25 mm" Allen CCF rodent atlases,
-    # or 10x SPM-scaled rodent EPI headers). When fov_ratio lies within ~2.2x (0.35 dex) of a decimal
-    # power 10^n (|n| >= 1), snap to the exact decimal unit factor 10^n so differences in FOV coverage
-    # (e.g., whole mouse head vs isolated brain) do not bias Nyquist ratio R = eff_m_min / d_f_min.
-    gm_f = (ffov[1] * ffov[2] * ffov[3]) ^ (1.0 / 3.0)
-    gm_m = (mfov[1] * mfov[2] * mfov[3]) ^ (1.0 / 3.0)
-    fov_ratio = (gm_f > 0) ? (gm_m / gm_f) : 1.0
-
-    if (fov_ratio > 3.5 || fov_ratio < (1.0 / 3.5)) {
-      log_r = log(fov_ratio) / log(10.0)
-      n10 = (log_r >= 0) ? int(log_r + 0.5) : int(log_r - 0.5)
-      diff10 = log_r - n10
-      if (diff10 < 0) diff10 = -diff10
-      unit_ratio = (n10 != 0 && diff10 <= 0.35) ? (10.0 ^ n10) : fov_ratio
+    if (has_um == 1 && unit_ratio > 0) {
       eff_m_min = d_m_min / unit_ratio
       for (i = 1; i <= 3; i++) eff_mfov[i] = mfov[i] / unit_ratio
     } else {
@@ -917,7 +974,10 @@ scale_space_params() {
       virt_vol[s_min] = V_s
     }
 
-    # --rough stops early before fine-resolution levels (at max(3, 2 * s_min), clamped to s_max)
+    # --rough stops early before fine-resolution levels (at max(3, 2 * s_min), clamped to s_max),
+    # while preserving orig_s_min for rel = s / orig_s_min so retained coarse levels keep their
+    # full default iteration budgets rather than weakening the coarse alignment.
+    orig_s_min = s_min
     if (is_rough == "on") {
       rough_min = (2 * s_min > 3) ? (2 * s_min) : 3
       s_min = (rough_min < s_max) ? rough_min : s_max
@@ -957,7 +1017,7 @@ scale_space_params() {
         sq = eff_s * eff_s - 1.0
         sig = (sq > 0) ? ((sqrt(sq) / fwhm_to_sigma) * d_f_min) : 0.0
       }
-      rel = s / s_min
+      rel = s / orig_s_min
       printf "%d %.4f %.4f %.0f\n", s, sig, rel, virt_vol[s]
     }
   }'
@@ -1331,7 +1391,8 @@ function make_affine_pyramid {
   local n_lvls=${#all_shrinks[@]}
   local s_max=${all_shrinks[0]}
   local s_min=${all_shrinks[-1]}
-  local r_max=${rel_map[$s_max]}
+  local active_span
+  active_span=$(awk -v smax="$s_max" -v smin="$s_min" 'BEGIN{printf "%.4f", (smin > 0) ? (smax / smin) : 1.0}')
 
   # Partition shrink levels across Rigid -> Similarity -> Affine stages with 1-scale transition
   # overlaps, and coordinate delayed mask activation:
@@ -1453,7 +1514,7 @@ function make_affine_pyramid {
       stage_transforms+=("Rigid[ ${lin_step} ]" "Similarity[ ${lin_step} ]" "Affine[ ${lin_step} ]")
       stage_masks+=("$default_coarse_mask" "yes" "yes")
       stage_shrink_lists+=("${all_shrinks[0]}" "${all_shrinks[0]} ${all_shrinks[1]}" "${all_shrinks[1]}")
-    elif ((s_max >= 8)) && awk -v rm="$r_max" 'BEGIN{exit !(rm >= 2.5)}'; then
+    elif ((s_max >= 8)) && awk -v rm="$active_span" 'BEGIN{exit !(rm >= 2.5)}'; then
       local -a c_list=()
       local -a m_list=()
       local -a f_med_list=()
@@ -1522,13 +1583,15 @@ function make_affine_pyramid {
       local -a m_list=()
       local -a f_list=()
       for s in "${all_shrinks[@]}"; do
-        if awk -v r="${rel_map[$s]}" -v rm="$r_max" 'BEGIN{hi = (rm >= 4.0) ? 3.0 : 2.0; exit !(r >= hi)}'; then
+        local r_act
+        r_act=$(awk -v s="$s" -v smin="$s_min" 'BEGIN{printf "%.4f", (smin > 0) ? (s / smin) : 1.0}')
+        if awk -v r="$r_act" -v rm="$active_span" 'BEGIN{hi = (rm >= 4.0) ? 3.0 : 2.0; exit !(r >= hi)}'; then
           c_list+=("$s")
         fi
-        if awk -v r="${rel_map[$s]}" -v rm="$r_max" 'BEGIN{hi = (rm >= 4.0) ? 3.0 : 2.0; lo = (rm >= 4.0) ? 2.0 : 1.5; exit !(r <= hi && r >= lo)}'; then
+        if awk -v r="$r_act" -v rm="$active_span" 'BEGIN{hi = (rm >= 4.0) ? 3.0 : 2.0; lo = (rm >= 4.0) ? 2.0 : 1.5; exit !(r <= hi && r >= lo)}'; then
           m_list+=("$s")
         fi
-        if awk -v r="${rel_map[$s]}" -v rm="$r_max" 'BEGIN{lo = (rm >= 4.0) ? 2.0 : 1.5; exit !(r <= lo)}'; then
+        if awk -v r="$r_act" -v rm="$active_span" 'BEGIN{lo = (rm >= 4.0) ? 2.0 : 1.5; exit !(r <= lo)}'; then
           f_list+=("$s")
         fi
       done
@@ -1652,14 +1715,14 @@ function finish() {
 trap finish EXIT
 
 # Place temporary working files on local disk (next to _arg_outputbasename, or in TMPDIR when
-# TMPDIR points to a non-tmpfs filesystem) rather than /tmp, which is often a RAM-backed tmpfs
-# that can exhaust host memory when holding multi-gigabyte warp fields or extracted volumes.
+# TMPDIR points to a non-tmpfs/ramfs filesystem) rather than RAM-backed tmpfs that can exhaust host
+# memory when holding multi-gigabyte warp fields or extracted volumes.
 output_parent_dir=$(dirname "${_arg_outputbasename}")
 mkdir -p "${output_parent_dir}"
 tmp_base_dir="${output_parent_dir}"
-if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && "${TMPDIR}" != /tmp && "${TMPDIR}" != /tmp/* && "${TMPDIR}" != /dev/shm* ]]; then
+if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && "${TMPDIR}" != /dev/shm && "${TMPDIR}" != /dev/shm/* ]]; then
   tmp_fstype=$(stat -f -c %T "${TMPDIR}" 2>/dev/null || echo "")
-  if [[ "${tmp_fstype}" != "tmpfs" && "${tmp_fstype}" != "ramfs" ]]; then
+  if [[ -n "${tmp_fstype}" && "${tmp_fstype}" != "tmpfs" && "${tmp_fstype}" != "ramfs" ]]; then
     tmp_base_dir="${TMPDIR}"
   fi
 fi
@@ -1668,7 +1731,7 @@ fi
 # into invoking TransformFileWriter on reg_1Warp.nii.gz and silently dropping the warp field.
 tmpdir=$(mktemp -d -p "${tmp_base_dir}" ".antsRegistration_affine_SyN_XXXXXX")
 
-ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=${ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS:-${THREADS_PER_COMMAND:-${QBATCH_THREADS_PER_COMMAND:=$(nproc)}}}
+export ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=${ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS:-${THREADS_PER_COMMAND:-${QBATCH_THREADS_PER_COMMAND:-$(nproc)}}}
 
 if [[ "${_arg_random_seed}" == "default" && -n "${ANTS_RANDOM_SEED:-}" ]]; then
   _arg_random_seed="${ANTS_RANDOM_SEED}"
@@ -1963,30 +2026,18 @@ moving_size=$(PrintHeader "${movingfile1}" 2 | tr -d '[:space:]')
 info "Fixed geometry: ${fixed_size} voxels @ ${fixed_spacing} mm"
 info "Moving geometry: ${moving_size} voxels @ ${moving_spacing} mm"
 
-# Compute geometric-mean physical FOV of fixed and moving images and detect extreme header unit
-# mismatches (>3.5x or <1/3.5x, e.g. 25 um = "25 mm" Allen CCF mouse NRRDs vs 0.03-0.1 mm NIfTIs, or
-# 10x SPM-scaled rodent headers). When fov_ratio lies within 0.35 dex (~2.24x) of 10^n (|n| >= 1),
-# snap unit_ratio to the exact power of 10 so whole-head vs isolated-brain FOV coverage differences
-# do not shrink or stretch anatomy during coarse initialization.
+# Validate --unit-scale ('auto', 'none', or positive numeric scale factor)
+if [[ "${_arg_unit_scale}" != "auto" && "${_arg_unit_scale}" != "none" ]]; then
+  if ! awk -v v="${_arg_unit_scale}" 'BEGIN{exit !(v ~ /^[+]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?$/ && (v+0) > 0)}'; then
+    failure "--unit-scale must be 'auto', 'none', or a positive number (got '${_arg_unit_scale}')"
+  fi
+fi
+effective_unit_scale="${_arg_unit_scale}"
+
+# Compute geometric-mean physical FOV of fixed and moving images and detect decimal (10^n) header
+# unit mismatches corroborated by voxel spacing ratio (via shared detect_unit_mismatch helper).
 read -r gm_fixed_fov gm_moving_fov fov_ratio unit_ratio has_unit_mismatch < <(
-  awk -v f_sz="$fixed_size" -v f_sp="$fixed_spacing" -v m_sz="$moving_size" -v m_sp="$moving_spacing" '
-  BEGIN {
-    split(f_sz, fsz, "x"); split(f_sp, fsp, "x")
-    split(m_sz, msz, "x"); split(m_sp, msp, "x")
-    gf = (fsz[1]*fsp[1] * fsz[2]*fsp[2] * fsz[3]*fsp[3]) ^ (1.0 / 3.0)
-    gm = (msz[1]*msp[1] * msz[2]*msp[2] * msz[3]*msp[3]) ^ (1.0 / 3.0)
-    r = (gf > 0) ? (gm / gf) : 1.0
-    um = (r > 3.5 || r < (1.0 / 3.5)) ? 1 : 0
-    ur = 1.0
-    if (um == 1) {
-      log_r = log(r) / log(10.0)
-      n10 = (log_r >= 0) ? int(log_r + 0.5) : int(log_r - 0.5)
-      diff10 = log_r - n10
-      if (diff10 < 0) diff10 = -diff10
-      ur = (n10 != 0 && diff10 <= 0.35) ? (10.0 ^ n10) : r
-    }
-    printf "%.8g %.8g %.8g %.8g %d\n", gf, gm, r, ur, um
-  }'
+  detect_unit_mismatch "${fixed_size}" "${fixed_spacing}" "${moving_size}" "${moving_spacing}" "${effective_unit_scale}"
 )
 
 if [[ ${_arg_far} == "on" && ${_arg_close} == "on" ]]; then
@@ -2053,7 +2104,7 @@ if ((has_unit_mismatch == 1)) && [[ "${_arg_skip_linear}" == "off" ]]; then
   done
   need_unit_norm=1
   saved_unit_scale="${unit_ratio}"
-  info "Header unit mismatch detected (FOV ratio ${fov_ratio}, unit scale ${saved_unit_scale}); normalizing moving header units to match fixed space"
+  warning "Header unit mismatch detected (FOV ratio ${fov_ratio}, unit scale ${saved_unit_scale}); normalizing moving header units to match fixed space (pass --unit-scale none to disable)"
 
   cat > "${unit_scale_txt}" <<EOF
 #Insight Transform File V1.0
@@ -2101,6 +2152,7 @@ EOF
   fov_ratio=$(awk -v gf="${gm_fixed_fov}" -v gm="${gm_moving_fov}" 'BEGIN{printf "%.8g", (gf > 0) ? (gm / gf) : 1.0}')
   unit_ratio="1.0"
   has_unit_mismatch=0
+  effective_unit_scale="none"
 fi
 
 # Anti-aliased coarse isotropic downsampling in physical header units (mm or um).
@@ -2657,16 +2709,23 @@ EOF
   fi
 }
 
-# When --far is enabled, override standard translation-only center initializers with full-sphere
-# antsAI multi-start orientation + scale search while preserving any explicit user transform files.
+# When --far is enabled, replace standard translation-only center initializers with full-sphere
+# antsAI multi-start orientation search. Reject contradictory '--initial-transform none', and if
+# the caller supplied an explicit transform file, preserve it without stacking an independent
+# antsAI search on top (which would double-apply bulk alignment).
 if [[ ${_arg_far} == "on" ]]; then
   case "${_arg_initial_transform}" in
     com-masks|com|cov|origin|antsai)
       _arg_initial_transform="antsai-far"
       ;;
     *)
-      info "--far enabled alongside custom --initial-transform '${_arg_initial_transform}'; prepending antsAI search"
-      _arg_initial_transform="${_arg_initial_transform},antsai-far"
+      IFS=', ' read -r -a _far_init_parts <<<"${_arg_initial_transform}"
+      for _fp in "${_far_init_parts[@]}"; do
+        if [[ "${_fp}" == "none" ]]; then
+          failure "--far and --initial-transform none are mutually exclusive! Remove --initial-transform none or omit --far"
+        fi
+      done
+      warning "--far: explicit --initial-transform '${_arg_initial_transform}' provided; skipping antsAI multi-start bootstrap to avoid double-applying bulk alignment (post-linear 180-deg symmetry verification remains active)"
       ;;
   esac
 fi

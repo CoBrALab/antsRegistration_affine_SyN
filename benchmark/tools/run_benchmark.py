@@ -76,6 +76,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -113,6 +114,11 @@ RESULT_COLUMNS = [
 
 # ------------------------------------------------------------------ helpers --
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+_ABORT_EVENT = threading.Event()
+
+
 def _filter_log_text(text):
     return "".join(
         line for line in text.splitlines(True)
@@ -121,27 +127,47 @@ def _filter_log_text(text):
     )
 
 
-def _terminate_process_group(proc, grace_s=5.0):
-    """Terminate the subprocess and every descendant in its session/process group."""
+def _kill_process_group(proc, sig):
+    """Send ``sig`` to ``proc`` and every descendant in its session/process group."""
     if os.name == "posix":
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(proc.pid, sig)
     else:
         with contextlib.suppress(OSError):
-            proc.terminate()
+            proc.kill() if sig == signal.SIGKILL else proc.terminate()
+
+
+def _terminate_process_group(proc, grace_s=5.0):
+    """Terminate the subprocess and every descendant in its session/process group."""
+    _kill_process_group(proc, signal.SIGTERM)
     try:
         return proc.communicate(timeout=grace_s)
     except subprocess.TimeoutExpired:
-        if os.name == "posix":
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            with contextlib.suppress(OSError):
-                proc.kill()
+        _kill_process_group(proc, signal.SIGKILL)
         return proc.communicate()
 
 
+def _terminate_all_active_procs(grace_s=2.0):
+    """Signal all live session-isolated child process groups (e.g. on Ctrl-C/SIGTERM/SIGHUP)."""
+    _ABORT_EVENT.set()
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_process_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc in procs):
+            break
+        time.sleep(0.05)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_process_group(proc, signal.SIGKILL)
+
+
 def sh(cmd, log=None, env=None, timeout=None):
+    if _ABORT_EVENT.is_set():
+        raise KeyboardInterrupt("benchmark aborted")
     cmd_s = [str(c) for c in cmd]
     proc = subprocess.Popen(
         cmd_s,
@@ -151,6 +177,11 @@ def sh(cmd, log=None, env=None, timeout=None):
         env=env,
         start_new_session=(os.name == "posix"),
     )
+    with _ACTIVE_PROCS_LOCK:
+        if _ABORT_EVENT.is_set():
+            _terminate_process_group(proc, grace_s=1.0)
+            raise KeyboardInterrupt("benchmark aborted")
+        _ACTIVE_PROCS.add(proc)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -164,6 +195,11 @@ def sh(cmd, log=None, env=None, timeout=None):
     except BaseException:
         _terminate_process_group(proc)
         raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    if _ABORT_EVENT.is_set():
+        raise KeyboardInterrupt("benchmark aborted")
     if log is not None:
         with open(log, "a") as f:
             f.write("$ " + shlex.join(cmd_s) + "\n")
@@ -726,8 +762,8 @@ def run_pair(p, data, out, a, exec_meta=None):
         with contextlib.suppress(Exception):
             cached = json.loads(row_cache.read_text())
             if cached.get("status") == "ok" and all(k in cached for k in ("nmi", "ncc", "ngf", "grad_cc")):
-                cached.setdefault("direction", p.get("direction", "fwd"))
-                cached.setdefault("inv_cons_mm", "")
+                for k, v in row.items():
+                    cached.setdefault(k, v)
                 # Backfill ic_pts.json only when all produced transforms are still present on disk
                 if not ic_cache.exists():
                     done_info = json.loads(done.read_text())
@@ -782,6 +818,23 @@ def run_pair(p, data, out, a, exec_meta=None):
     done_info = json.loads(done.read_text())
     row["runtime_s"] = done_info["runtime_s"]
     expected_xfms = expected_transforms_for_pair(d, done_info)
+    # In --score-only mode, if required transforms were pruned (default without --keep) and a valid
+    # cached 'ok' row.json already exists, preserve that cached row instead of replacing good rows
+    # in results.tsv with score_error (while still refusing to silently fall back to affine-only).
+    if a.score_only and expected_xfms is not None:
+        missing_xfms = [name for name in expected_xfms if not (d / name).exists()]
+        if missing_xfms and row_cache.exists():
+            with contextlib.suppress(Exception):
+                cached = json.loads(row_cache.read_text())
+                if cached.get("status") == "ok" and all(k in cached for k in ("nmi", "ncc", "ngf", "grad_cc")):
+                    for k, v in row.items():
+                        cached.setdefault(k, v)
+                    print(
+                        f"[score-only] {p['pair_id']}: required transform(s) missing ({', '.join(missing_xfms)}); "
+                        "preserving cached ok row from row.json",
+                        file=sys.stderr, flush=True,
+                    )
+                    return cached, False
     try:
         score(p, data, d, base, row, render_qc=not a.no_montage, expected_xfms=expected_xfms)
         row["status"] = "ok"
@@ -1438,7 +1491,21 @@ def main():
     rows = []
     executed_ids = []
     reused_ids = []
-    with cf.ThreadPoolExecutor(a.jobs) as ex:
+    _ABORT_EVENT.clear()
+    interrupted_sig = []
+    prev_handlers = {}
+
+    def _on_signal(signum, _frame):
+        interrupted_sig.append(signum)
+        _ABORT_EVENT.set()
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
+
+    handled_sigs = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+    for sig in handled_sigs:
+        prev_handlers[sig] = signal.signal(sig, _on_signal)
+
+    ex = cf.ThreadPoolExecutor(a.jobs)
+    try:
         futs = {ex.submit(run_pair, p, data, out, a, exec_meta): p for p in sel}
         for i, fu in enumerate(cf.as_completed(futs), 1):
             r, did_run = fu.result()
@@ -1451,6 +1518,17 @@ def main():
                   f"{r['status']} {r['runtime_s']}s {r['metric']}={r.get('value', '')} "
                   f"(id {r.get('baseline', '')}) | NMI={r.get('nmi', '')} NCC={r.get('ncc', '')} "
                   f"NGF={r.get('ngf', '')} gCC={r.get('grad_cc', '')}", flush=True)
+        ex.shutdown(wait=True)
+    except KeyboardInterrupt:
+        _terminate_all_active_procs(grace_s=2.0)
+        ex.shutdown(wait=True, cancel_futures=True)
+        shutil.rmtree(run_tmp, ignore_errors=True)
+        sig_num = interrupted_sig[-1] if interrupted_sig else signal.SIGINT
+        print(f"\n[aborted] terminated active child process groups (signal {sig_num})", file=sys.stderr, flush=True)
+        sys.exit(128 + int(sig_num))
+    finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
     # Record executed vs reused pairs in run.json without clobbering original provenance
     run_doc["executions"][-1]["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
     run_doc["executions"][-1]["pairs_executed"] = sorted(executed_ids)
