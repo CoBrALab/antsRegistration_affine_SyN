@@ -257,7 +257,7 @@ def main():
     p.add_argument("cmd", choices=["prepare", "manifest", "select", "pairs"])
     p.add_argument("datasets", nargs="*")
     a = p.parse_args()
-    data_dir = Path(a.data_dir).expanduser()
+    data_dir = Path(a.data_dir).expanduser().resolve()
     datasets = a.datasets or list(rules.RULES)
     if a.cmd == "prepare":
         prepare(data_dir, datasets)

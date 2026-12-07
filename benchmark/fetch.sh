@@ -122,19 +122,21 @@ h_mindboggle101() {
   # extract only those subject folders, delete the tarball.
   "${HELPER[@]}" dataverse doi:10.7910/DVN/HMQKCK "$1" --only label_definitions.txt \
     label-issues_201903.txt subject_list_Mindboggle101.txt subject_sources_Mindboggle101.txt
-  local s cohort tb
+  local s cohort tb stamp
   declare -A want=()
   for s in $(subjects h_mindboggle101); do
     cohort=${s%-*}; [[ $cohort == Twins-2 ]] && cohort=Extra-18
     want[$cohort]+="${s} "
   done
   for cohort in "${!want[@]}"; do
-    [[ -d "$1/${cohort}_volumes" ]] && continue
+    stamp="$1/.${cohort}_volumes.extracted"
+    [[ -f "$stamp" ]] && continue
     tb="${cohort}_volumes.tar.gz"
     "${HELPER[@]}" dataverse doi:10.7910/DVN/HMQKCK "$1" --only "$tb"
     for s in ${want[$cohort]}; do
       tar -xzf "$1/$tb" -C "$1" --warning=no-unknown-keyword "${cohort}_volumes/${s}"
     done
+    date -Iseconds > "$stamp"
     rm -f "$1/$tb"
   done
 }

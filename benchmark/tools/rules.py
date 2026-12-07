@@ -32,7 +32,13 @@ def rule(fn):
 def R(data_dir, path, **kw):
     """Build a record; path may be absolute or relative to data_dir."""
     p = Path(path)
-    rel = p.relative_to(data_dir) if p.is_absolute() else p
+    d = Path(data_dir)
+    if p.is_absolute():
+        rel = p.relative_to(d.resolve() if not d.is_absolute() else d)
+    elif p.is_relative_to(d):
+        rel = p.relative_to(d)
+    else:
+        rel = p
     rec = {"session": "", "is_template": "no", "belongs_to": "", "gt_provenance": "",
            "notes": "", "path": str(rel)}
     rec.update(kw)

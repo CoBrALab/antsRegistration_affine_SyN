@@ -11,7 +11,8 @@ Usage:
       [--jobs N] [--threads T] [--extra-args "..."] [--no-suggested-args] [--use-masks]
       [--method wrapper|syn-script] [--ants-bin DIR] [--wrapper PATH]
       [--compare BASELINE_LABEL] [--compare-only]
-      [--score-only] [--montage-only] [--no-montage] [--rerun] [--keep] [-d DATA_DIR]
+      [--score-only] [--montage-only] [--no-montage] [--rerun] [--keep]
+      [--allow-mixed-provenance] [-d DATA_DIR]
 
 Methods:
   wrapper     antsRegistration_affine_SyN.sh (this repository) with each pair's
@@ -71,10 +72,12 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
 from pathlib import Path
 
@@ -110,18 +113,64 @@ RESULT_COLUMNS = [
 
 # ------------------------------------------------------------------ helpers --
 
+def _filter_log_text(text):
+    return "".join(
+        line for line in text.splitlines(True)
+        if "HDF5-DIAG" not in line and not line.startswith("  #0")
+        and "major:" not in line and "minor:" not in line
+    )
+
+
+def _terminate_process_group(proc, grace_s=5.0):
+    """Terminate the subprocess and every descendant in its session/process group."""
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    try:
+        return proc.communicate(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        return proc.communicate()
+
+
 def sh(cmd, log=None, env=None, timeout=None):
-    r = subprocess.run([str(c) for c in cmd], check=False, capture_output=True, text=True, env=env,
-                       timeout=timeout)
+    cmd_s = [str(c) for c in cmd]
+    proc = subprocess.Popen(
+        cmd_s,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        out_part, err_part = _terminate_process_group(proc)
+        if log is not None:
+            with open(log, "a") as f:
+                f.write("$ " + shlex.join(cmd_s) + "\n")
+                f.write(_filter_log_text((out_part or "") + (err_part or "")))
+                f.write(f"[timeout after {timeout}s; terminated process group {proc.pid}]\n")
+        raise
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
     if log is not None:
         with open(log, "a") as f:
-            f.write("$ " + shlex.join(str(c) for c in cmd) + "\n")
-            f.write("".join(l for l in (r.stdout + r.stderr).splitlines(True)
-                            if "HDF5-DIAG" not in l and not l.startswith("  #0")
-                            and "major:" not in l and "minor:" not in l))
-    if r.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed ({r.returncode}); see {log}")
-    return r.stdout
+            f.write("$ " + shlex.join(cmd_s) + "\n")
+            f.write(_filter_log_text((stdout or "") + (stderr or "")))
+    if proc.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}); see {log}")
+    return stdout or ""
 
 
 def nifti_path(path):
@@ -133,10 +182,14 @@ def nifti_path(path):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)  # never write into raw/
         cache = CACHE_DIR / (hashlib.sha1(str(path).encode()).hexdigest()[:12] + f"-{path.name}.nii.gz")
         if not cache.exists():
-            tmp = cache.with_name(f"{cache.name}.{os.getpid()}.tmp.nii.gz")
-            subprocess.run(["ConvertImage", "3", str(path), str(tmp)], check=True,
-                           capture_output=True)
-            os.replace(tmp, cache)
+            tmp = cache.with_name(f".{cache.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp.nii.gz")
+            try:
+                subprocess.run(["ConvertImage", "3", str(path), str(tmp)], check=True,
+                               capture_output=True)
+                os.replace(tmp, cache)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         path = cache
     img = nib.load(str(path))
     if len(img.shape) > 3 and any(s > 1 for s in img.shape[3:]):
@@ -145,14 +198,18 @@ def nifti_path(path):
         if not cache3d.name.endswith((".nii", ".nii.gz")):
             cache3d = cache3d.with_name(cache3d.name + ".nii.gz")
         if not cache3d.exists():
-            tmp = cache3d.with_name(f"{cache3d.name}.{os.getpid()}.tmp.nii.gz")
-            arr = np.asanyarray(img.dataobj)
-            while arr.ndim > 3:
-                arr = arr[..., 0]
-            hdr = img.header.copy()
-            hdr.set_data_shape(arr.shape[:3])
-            nib.Nifti1Image(arr, img.affine, hdr).to_filename(str(tmp))
-            os.replace(tmp, cache3d)
+            tmp = cache3d.with_name(f".{cache3d.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp.nii.gz")
+            try:
+                arr = np.asanyarray(img.dataobj)
+                while arr.ndim > 3:
+                    arr = arr[..., 0]
+                hdr = img.header.copy()
+                hdr.set_data_shape(arr.shape[:3])
+                nib.Nifti1Image(arr, img.affine, hdr).to_filename(str(tmp))
+                os.replace(tmp, cache3d)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         path = cache3d
     return path
 
@@ -316,13 +373,51 @@ def render_pair_strip(fixed_path, warped_path, mask_path, out_png, panel_px=192)
     strip.save(out_png)
 
 
-def transforms(base):
+def produced_transforms(base):
+    """Return transform filenames currently present on disk for a registration prefix."""
+    names = []
+    for suffix in ("0GenericAffine.mat", "1Warp.nii.gz", "1InverseWarp.nii.gz"):
+        p = Path(f"{base}{suffix}")
+        if p.exists():
+            names.append(p.name)
+    return names
+
+
+def expected_transforms_for_pair(d, done_info=None, row_info=None):
+    """Return the transform filenames required to score or preview a pair.
+    Uses explicit 'transforms' recorded in DONE when available; for legacy runs whose
+    DONE predates transform tracking, infers nonlinear warps from jac_min/jac_neg_frac."""
+    if done_info and isinstance(done_info.get("transforms"), list):
+        return list(done_info["transforms"])
+    if row_info is None:
+        rc = d / "row.json"
+        if rc.exists():
+            with contextlib.suppress(Exception):
+                row_info = json.loads(rc.read_text())
+    if row_info and (row_info.get("jac_min") not in ("", None)
+                     or row_info.get("jac_neg_frac") not in ("", None)):
+        return ["reg_0GenericAffine.mat", "reg_1Warp.nii.gz", "reg_1InverseWarp.nii.gz"]
+    return None
+
+
+def transforms(base, expected=None):
     """Forward list maps fixed-space points into moving space, i.e. it is the list for
-    warping the moving image into fixed space. Inverse list maps moving -> fixed points."""
+    warping the moving image into fixed space. Inverse list maps moving -> fixed points.
+    When ``expected`` is provided, raises RuntimeError if any required transform is missing."""
+    base = Path(base)
+    if expected is not None:
+        missing = [name for name in expected if not (base.parent / name).exists()]
+        if missing:
+            raise RuntimeError(
+                f"required transform(s) missing ({', '.join(missing)}); "
+                "re-run with --keep to retain warp fields"
+            )
     aff, warp, inv = (Path(f"{base}0GenericAffine.mat"), Path(f"{base}1Warp.nii.gz"),
                       Path(f"{base}1InverseWarp.nii.gz"))
     if not aff.exists():
         return None, None, None
+    if warp.exists() != inv.exists():
+        raise RuntimeError("incomplete nonlinear transform pair on disk (1Warp/1InverseWarp mismatch)")
     fwd = ([str(warp)] if warp.exists() else []) + [str(aff)]
     invl = [f"[{aff},1]"] + ([str(inv)] if inv.exists() else [])
     return fwd, invl, (warp if warp.exists() else None)
@@ -341,11 +436,16 @@ def resample(src, ref, tlist, interp, out, log, default_val=None):
     return out
 
 
-def dice_labels(a, b, region=None):
-    """Mean Dice over labels present in b (fixed truth); a is the warped moving truth."""
+def dice_labels(a, b, region=None, symmetric=False):
+    """Mean Dice over non-zero labels.
+    When symmetric=False (direct scoring), averages over labels present in b (fixed truth);
+    when symmetric=True (peer comparison), averages over the union of labels in a and b."""
     if region is not None:
         a, b = a[region], b[region]
-    labs = [l for l in np.unique(b) if l != 0]
+    if symmetric:
+        labs = [l for l in np.union1d(np.unique(a), np.unique(b)) if l != 0]
+    else:
+        labs = [l for l in np.unique(b) if l != 0]
     if not labs:
         return float("nan")
     ds = []
@@ -611,7 +711,7 @@ def build_command(p, data, base, a):
     return cmd
 
 
-def run_pair(p, data, out, a):
+def run_pair(p, data, out, a, exec_meta=None):
     d = out / p["pair_id"]
     d.mkdir(parents=True, exist_ok=True)
     base = d / "reg_"
@@ -628,17 +728,21 @@ def run_pair(p, data, out, a):
             if cached.get("status") == "ok" and all(k in cached for k in ("nmi", "ncc", "ngf", "grad_cc")):
                 cached.setdefault("direction", p.get("direction", "fwd"))
                 cached.setdefault("inv_cons_mm", "")
-                # Backfill ic_pts.json for cached linear-only runs whose 0GenericAffine.mat is on disk
-                if not ic_cache.exists() and cached.get("jac_min", "") in ("", None):
-                    fwd_c, invl_c, _ = transforms(base)
-                    if fwd_c is not None:
-                        with contextlib.suppress(Exception):
+                # Backfill ic_pts.json only when all produced transforms are still present on disk
+                if not ic_cache.exists():
+                    done_info = json.loads(done.read_text())
+                    expected = expected_transforms_for_pair(d, done_info, row_info=cached)
+                    with contextlib.suppress(Exception):
+                        fwd_c, invl_c, _ = transforms(base, expected=expected)
+                        if fwd_c is not None:
                             _write_ic_points(p, data, d, fwd_c, invl_c, None)
-                return cached
+                return cached, False
 
     need_run = (not a.score_only) and (a.rerun or not done.exists() or not row_cache.exists())
     if need_run:
-        for f in list(d.glob("reg_*")) + [done, row_cache]:
+        for f in (list(d.glob("reg_*")) + list(d.glob("warpedgt_*.nii.gz"))
+                  + list(d.glob("identgt_*.nii.gz"))
+                  + [done, row_cache, ic_cache, d / "qc_slices.png", d / "tpl_points.json"]):
             f.unlink(missing_ok=True)
         for td_old in list(d.glob(".antsRegistration_affine_SyN*")) + [d / "_tmp"]:
             if td_old.is_dir():
@@ -647,30 +751,50 @@ def run_pair(p, data, out, a):
         pair_tmp.mkdir(parents=True, exist_ok=True)
         log.write_text("")
         env = dict(os.environ, ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS=str(a.threads), TMPDIR=str(pair_tmp))
+        cmd = build_command(p, data, base, a)
         t0 = time.time()
         try:
-            sh(build_command(p, data, base, a), log, env=env, timeout=a.timeout)
-            done.write_text(json.dumps({"runtime_s": round(time.time() - t0, 1)}))
+            sh(cmd, log, env=env, timeout=a.timeout)
+            done_payload = {
+                "runtime_s": round(time.time() - t0, 1),
+                "transforms": produced_transforms(base),
+            }
+            if exec_meta is not None:
+                done_payload["provenance"] = {
+                    "started": exec_meta["started"],
+                    "repo_commit": exec_meta["repo_commit"],
+                    "repo_dirty": exec_meta["repo_dirty"],
+                    "method": exec_meta["method"],
+                    "wrapper_sha256": exec_meta["wrapper_sha256"],
+                    "ants_bin": exec_meta["ants_bin"],
+                    "ants_version": exec_meta["ants_version"],
+                    "cmd": [str(c) for c in cmd],
+                }
+            done.write_text(json.dumps(done_payload, indent=2))
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             row.update(status="fail", runtime_s=round(time.time() - t0, 1), notes=str(e))
-            return row
+            return row, True
         finally:
             shutil.rmtree(pair_tmp, ignore_errors=True)
     if not done.exists():
         row["status"] = "not_run"
-        return row
-    row["runtime_s"] = json.loads(done.read_text())["runtime_s"]
+        return row, need_run
+    done_info = json.loads(done.read_text())
+    row["runtime_s"] = done_info["runtime_s"]
+    expected_xfms = expected_transforms_for_pair(d, done_info)
     try:
-        score(p, data, d, base, row, render_qc=not a.no_montage)
+        score(p, data, d, base, row, render_qc=not a.no_montage, expected_xfms=expected_xfms)
         row["status"] = "ok"
         row_cache.write_text(json.dumps(row))
     except Exception as e:  # noqa: BLE001 - scoring failure is a result, not a crash
         row.update(status="score_error", notes=f"{type(e).__name__}: {e}")
     if not a.keep:
-        for f in (list(d.glob("reg_1*Warp.nii.gz")) + list(d.glob("tmp_*"))
-                  + list(d.glob("reg_*Warped.nii.gz"))):
-            f.unlink()
-    return row
+        cleanup = list(d.glob("tmp_*"))
+        if not a.score_only:
+            cleanup += list(d.glob("reg_1*Warp.nii.gz")) + list(d.glob("reg_*Warped.nii.gz"))
+        for f in cleanup:
+            f.unlink(missing_ok=True)
+    return row, need_run
 
 
 def _write_ic_points(p, data, d, fwd, invl, log):
@@ -693,10 +817,10 @@ def _write_ic_points(p, data, d, fwd, invl, log):
     (d / "ic_pts.json").write_text(json.dumps(payload))
 
 
-def score(p, data, d, base, row, render_qc=True):
+def score(p, data, d, base, row, render_qc=True, expected_xfms=None):
     log = d / "score.log"
     log.write_text("")
-    fwd, invl, warp = transforms(base)
+    fwd, invl, warp = transforms(base, expected=expected_xfms)
     if fwd is None:
         raise RuntimeError("no transform written")
     fixed = data / p["fixed_path"]
@@ -705,9 +829,11 @@ def score(p, data, d, base, row, render_qc=True):
     fmask = data / p["fixed_mask"] if p["fixed_mask"] else None
     region = foreground(fix_3d, fmask)
 
+    ic_file = d / "ic_pts.json"
     try:
         _write_ic_points(p, data, d, fwd, invl, log)
     except Exception as e:  # noqa: BLE001
+        ic_file.unlink(missing_ok=True)
         with open(log, "a") as lf:
             lf.write(f"[ic_pts warning] {type(e).__name__}: {e}\n")
 
@@ -725,9 +851,11 @@ def score(p, data, d, base, row, render_qc=True):
         row[k_sim] = round(w_v, 4)
         row[f"{k_sim}_identity"] = round(i_v, 4)
     if render_qc:
+        qc_png = d / "qc_slices.png"
         try:
-            render_pair_strip(fix_3d, d / "tmp_warped.nii.gz", fmask, d / "qc_slices.png")
+            render_pair_strip(fix_3d, d / "tmp_warped.nii.gz", fmask, qc_png)
         except Exception as e:  # noqa: BLE001 - visual QC should never abort metric scoring
+            qc_png.unlink(missing_ok=True)
             with open(log, "a") as lf:
                 lf.write(f"[qc_slices warning] {type(e).__name__}: {e}\n")
 
@@ -784,10 +912,17 @@ def score(p, data, d, base, row, render_qc=True):
             mapped = map_points(mp, invl, d, "moving2tpl", log)
             (d / "tpl_points.json").write_text(json.dumps({"reg": mapped, "identity": mp}))
     elif kind == "scanner_space":
-        sh(["antsApplyTransforms", "-d", "3", "-r", fix_3d, "-o", f"[{d / 'tmp_disp.nii.gz'},1]"]
+        disp_path = d / "tmp_disp.nii.gz"
+        sh(["antsApplyTransforms", "-d", "3", "-r", fix_3d, "-o", f"[{disp_path},1]"]
            + [x for t in fwd for x in ("-t", t)], log)
-        disp = load(d / "tmp_disp.nii.gz").squeeze()
-        mag = np.linalg.norm(disp.reshape(*disp.shape[:3], -1), axis=-1)
+        # Load the NIfTI displacement field directly so all 3 vector components survive
+        # (load()/nifti_path() collapses dimensions > 3 to [..., 0]).
+        disp = np.asanyarray(nib.load(str(disp_path)).dataobj)
+        if disp.ndim == 5 and disp.shape[3] == 1:
+            disp = disp[:, :, :, 0, :]
+        if disp.ndim != 4 or disp.shape[-1] != 3:
+            raise RuntimeError(f"unexpected displacement field shape: {disp.shape}")
+        mag = np.linalg.norm(disp, axis=-1)
         r = region if region.shape == mag.shape else np.ones(mag.shape, bool)
         row["value"], row["baseline"] = round(float(mag[r].mean()), 3), 0.0
     if row.get("value") not in ("", None) and row.get("baseline") not in ("", None):
@@ -840,15 +975,17 @@ def aggregate(rows, pairs, out, data):
             p0 = by_id[rs[0]["pair_id"]]
             gt_rel = p0["moving_gt"] or p0["fixed_gt"]
             nsets = len(gt_rel.split(","))
+            rs_sorted = sorted(rs, key=lambda r: r["pair_id"])
             for which, prefix in (("value", "warpedgt"), ("baseline", "identgt")):
                 imgs = {r["pair_id"]: [load(out / r["pair_id"] / f"{prefix}_{i}.nii.gz").squeeze()
-                                       for i in range(nsets)] for r in rs}
+                                       for i in range(nsets)] for r in rs_sorted}
                 per = defaultdict(list)
                 for x, y in itertools.combinations(imgs, 2):
-                    v = float(np.nanmean([dice_labels(a, b) for a, b in zip(imgs[x], imgs[y])]))
+                    v = float(np.nanmean([dice_labels(a, b, symmetric=True)
+                                          for a, b in zip(imgs[x], imgs[y])]))
                     per[x].append(v)
                     per[y].append(v)
-                for r in rs:
+                for r in rs_sorted:
                     r[which] = round(float(np.mean(per[r["pair_id"]])), 4)
         else:
             pts = {r["pair_id"]: json.loads((out / r["pair_id"] / "tpl_points.json").read_text())
@@ -1025,7 +1162,7 @@ def _save_montage_sheet(rows_subset, out_dir, out_png, cols=None, panel_px=192):
 
 def ensure_missing_strips(rows, pairs_by_id, data, out):
     """Backfill qc_slices.png for already-scored pairs (e.g. --montage-only on older runs)
-    when reg_0GenericAffine.mat is present on disk."""
+    only when all produced transforms are still present on disk."""
     for r in rows:
         pid = r["pair_id"]
         d = out / pid
@@ -1033,7 +1170,17 @@ def ensure_missing_strips(rows, pairs_by_id, data, out):
         if sp_png.exists() or pid not in pairs_by_id:
             continue
         p = pairs_by_id[pid]
-        fwd, _, _ = transforms(d / "reg_")
+        done_info = None
+        done_path = d / "DONE"
+        if done_path.exists():
+            with contextlib.suppress(Exception):
+                done_info = json.loads(done_path.read_text())
+        expected = expected_transforms_for_pair(d, done_info, row_info=r)
+        try:
+            fwd, _, _ = transforms(d / "reg_", expected=expected)
+        except RuntimeError as e:
+            print(f"[montage warning] skipping {pid}: {e}", file=sys.stderr)
+            continue
         if fwd is None:
             continue
         fix_3d = nifti_path(data / p["fixed_path"])
@@ -1093,6 +1240,24 @@ IMAGE_PATH = {}
 CACHE_DIR = Path("/nonexistent")
 
 
+def _provenance_signature(meta):
+    args_d = meta.get("args") or {}
+    return {
+        "method": meta.get("method"),
+        "wrapper_sha256": meta.get("wrapper_sha256"),
+        "ants_version": meta.get("ants_version"),
+        "extra_args": args_d.get("extra_args", ""),
+        "no_suggested_args": bool(args_d.get("no_suggested_args", False)),
+        "use_masks": bool(args_d.get("use_masks", False)),
+    }
+
+
+def _provenance_diffs(prev_meta, cur_meta):
+    prev_sig = _provenance_signature(prev_meta)
+    cur_sig = _provenance_signature(cur_meta)
+    return [k for k in prev_sig if prev_sig[k] != cur_sig[k]]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1125,8 +1290,10 @@ def main():
     ap.add_argument("--no-montage", action="store_true", help="skip visual QC montage generation")
     ap.add_argument("--rerun", action="store_true", help="rerun pairs that already have outputs")
     ap.add_argument("--keep", action="store_true", help="keep warp fields and temporaries")
+    ap.add_argument("--allow-mixed-provenance", action="store_true",
+                    help="allow reusing an existing label when wrapper/ANTs/registration args differ from run.json")
     a = ap.parse_args()
-    data = Path(a.data_dir).expanduser()
+    data = Path(a.data_dir).expanduser().resolve()
     out = data / "results" / a.label
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1155,7 +1322,6 @@ def main():
                  "CreateJacobianDeterminantImage", "antsRegistration"):
         if shutil.which(tool) is None:
             sys.exit(f"{tool} (ANTs) not on PATH")
-    data = Path(a.data_dir).expanduser()
     global CACHE_DIR
     CACHE_DIR = data / "work" / "_nifti_cache"
     with open(data / "images.tsv") as f:
@@ -1209,28 +1375,88 @@ def main():
     git = lambda *c: subprocess.run(["git", "-C", str(REPO), *c], check=False, capture_output=True,
                                     text=True).stdout.strip()
     ver = subprocess.run(["antsRegistration", "--version"], check=False, capture_output=True, text=True).stdout
-    (out / "run.json").write_text(json.dumps({
+    exec_meta = {
         "started": datetime.datetime.now().isoformat(timespec="seconds"),
+        "mode": "score_only" if a.score_only else ("rerun" if a.rerun else "run"),
         "args": vars(a), "n_pairs": len(sel),
-        "repo_commit": git("rev-parse", "HEAD"), "repo_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "repo_commit": git("rev-parse", "HEAD"),
+        "repo_dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
         "method": a.method,
         "wrapper_sha256": (hashlib.sha256(Path(a.wrapper).read_bytes()).hexdigest()
                            if a.method == "wrapper" else None),
         "ants_bin": a.ants_bin,
-        "ants_version": ver.strip().splitlines()[0] if ver else ""}, indent=2))
+        "ants_version": ver.strip().splitlines()[0] if ver else "",
+    }
+    run_json_path = out / "run.json"
+    prev_run = None
+    if run_json_path.exists():
+        with contextlib.suppress(Exception):
+            prev_run = json.loads(run_json_path.read_text())
+
+    existing_res_ids = set()
+    if res.exists():
+        with open(res) as f:
+            existing_res_ids = {r["pair_id"] for r in csv.DictReader(f, delimiter="\t")}
+    existing_done_ids = {p_d.parent.name for p_d in out.glob("*/DONE")}
+    sel_ids = {p["pair_id"] for p in sel}
+    kept_outside_sel = (existing_res_ids | existing_done_ids) - sel_ids
+    full_replacement = (not a.score_only) and a.rerun and (not kept_outside_sel)
+
+    if prev_run is not None and not a.score_only:
+        diffs = _provenance_diffs(prev_run, exec_meta)
+        if diffs and not full_replacement and not a.allow_mixed_provenance:
+            shutil.rmtree(run_tmp, ignore_errors=True)
+            sys.exit(
+                f"label '{a.label}' already exists with different provenance ({', '.join(diffs)}); "
+                "use a new --label, rerun all pairs, pass --score-only, or pass --allow-mixed-provenance"
+            )
+
+    # For a new label or full replacement, write top-level run.json immediately so in-flight runs
+    # record their provenance; otherwise preserve existing top-level provenance and append history.
+    if prev_run is None and not a.score_only:
+        run_doc = dict(exec_meta)
+        run_doc["executions"] = [dict(exec_meta)]
+        run_json_path.write_text(json.dumps(run_doc, indent=2))
+    elif prev_run is not None and full_replacement:
+        prior = list(prev_run.get("executions", []))
+        if not prior:
+            prior = [{k: v for k, v in prev_run.items() if k != "executions"}]
+        run_doc = dict(exec_meta)
+        run_doc["executions"] = prior + [dict(exec_meta)]
+        run_json_path.write_text(json.dumps(run_doc, indent=2))
+    else:
+        run_doc = dict(prev_run) if prev_run is not None else dict(exec_meta)
+        if "executions" not in run_doc:
+            run_doc["executions"] = [{k: v for k, v in run_doc.items() if k != "executions"}]
+        if prev_run is not None and not a.score_only and _provenance_diffs(prev_run, exec_meta):
+            run_doc["mixed_provenance"] = True
+        run_doc["executions"].append(dict(exec_meta))
+
     print(f"[run] {a.method}: {len(sel)} pairs -> {out} ({a.jobs} jobs x {a.threads} threads; "
           f"ANTs {a.ants_bin})", flush=True)
 
     rows = []
+    executed_ids = []
+    reused_ids = []
     with cf.ThreadPoolExecutor(a.jobs) as ex:
-        futs = {ex.submit(run_pair, p, data, out, a): p for p in sel}
+        futs = {ex.submit(run_pair, p, data, out, a, exec_meta): p for p in sel}
         for i, fu in enumerate(cf.as_completed(futs), 1):
-            r = fu.result()
+            r, did_run = fu.result()
             rows.append(r)
+            if did_run:
+                executed_ids.append(r["pair_id"])
+            else:
+                reused_ids.append(r["pair_id"])
             print(f"[{i}/{len(sel)}] {r['pair_id']} {r['dataset_id']} {r['pair_type']} "
                   f"{r['status']} {r['runtime_s']}s {r['metric']}={r.get('value', '')} "
                   f"(id {r.get('baseline', '')}) | NMI={r.get('nmi', '')} NCC={r.get('ncc', '')} "
                   f"NGF={r.get('ngf', '')} gCC={r.get('grad_cc', '')}", flush=True)
+    # Record executed vs reused pairs in run.json without clobbering original provenance
+    run_doc["executions"][-1]["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
+    run_doc["executions"][-1]["pairs_executed"] = sorted(executed_ids)
+    run_doc["executions"][-1]["pairs_reused"] = sorted(set(reused_ids) | kept_outside_sel)
+    if prev_run is not None or executed_ids or not a.score_only:
+        run_json_path.write_text(json.dumps(run_doc, indent=2))
     # Merge with earlier results of this label so partial reruns do not drop rows or tmpl_groups.
     if res.exists():
         with open(res) as f:
